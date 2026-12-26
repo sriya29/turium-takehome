@@ -1,0 +1,10 @@
+assignment.pdf
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+frontend/dist/
+data/
+*.csv
+.pytest_cache/
+.DS_Store
