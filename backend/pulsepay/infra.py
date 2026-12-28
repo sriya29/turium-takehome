@@ -12,6 +12,7 @@ import asyncpg
 import redis.asyncio as aioredis
 
 from pulsepay.config import settings
+from pulsepay.telemetry import current_ids
 
 T = TypeVar("T")
 
@@ -26,6 +27,9 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
             "msg": record.getMessage(),
         }
+        ids = current_ids()
+        if ids:  # correlate log lines with the trace in Jaeger
+            out["trace_id"], out["span_id"] = ids
         extra = getattr(record, "fields", None)
         if extra:
             out.update(extra)
@@ -41,7 +45,6 @@ def setup_logging(service: str) -> logging.Logger:
     root.handlers = [handler]
     root.setLevel(logging.INFO)
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
-    logging.getLogger("httpx").setLevel(logging.WARNING)
     return logging.getLogger(service)
 
 

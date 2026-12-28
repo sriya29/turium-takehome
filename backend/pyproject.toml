@@ -1,0 +1,10 @@
+[project]
+name = "pulsepay"
+version = "1.0.0"
+description = "Multi-tenant bulk payout & webhook platform (FastAPI backend, worker, dispatcher)"
+requires-python = ">=3.12"
+# Pinned runtime dependencies live in requirements.txt (installed by the Dockerfile).
+
+[tool.pytest.ini_options]
+pythonpath = ["."]   # makes `import pulsepay` work with a plain `pytest`, from any directory
+testpaths = ["tests"]

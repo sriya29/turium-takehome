@@ -1,0 +1,59 @@
+"""FastAPI dependencies: typed access to the services in the Container.
+
+Usage in a router:  async def handler(svc: Transfers): ...
+"""
+
+from typing import Annotated
+
+from fastapi import Depends, Request
+
+from pulsepay.api.container import Container
+from pulsepay.bus import EventBus
+from pulsepay.services.analytics import AnalyticsService
+from pulsepay.services.batches import BatchService
+from pulsepay.services.mock_receiver import MockReceiver
+from pulsepay.services.payouts import PayoutService
+from pulsepay.services.stress import StressService
+from pulsepay.services.system import SystemService
+from pulsepay.services.transfers import TransferService
+from pulsepay.services.webhooks import WebhookService
+
+
+def get_container(request: Request) -> Container:
+    return request.app.state.container
+
+
+ContainerDep = Annotated[Container, Depends(get_container)]
+
+
+def _service(name: str):
+    def dependency(container: ContainerDep):
+        return getattr(container, name)
+    dependency.__name__ = f"get_{name}"
+    return Depends(dependency)
+
+
+System = Annotated[SystemService, _service("system")]
+Transfers = Annotated[TransferService, _service("transfers")]
+Batches = Annotated[BatchService, _service("batches")]
+Payouts = Annotated[PayoutService, _service("payouts")]
+Analytics = Annotated[AnalyticsService, _service("analytics")]
+Webhooks = Annotated[WebhookService, _service("webhooks")]
+Receiver = Annotated[MockReceiver, _service("mock_receiver")]
+Stress = Annotated[StressService, _service("stress")]
+
+
+async def require_tenant(tenant_id: str, system: System) -> str:
+    """Path dependency: 404 for an unknown tenant, otherwise the tenant id."""
+    await system.require_tenant(tenant_id)
+    return tenant_id
+
+
+TenantId = Annotated[str, Depends(require_tenant)]
+
+
+def get_bus(container: ContainerDep) -> EventBus:
+    return container.bus
+
+
+Bus = Annotated[EventBus, Depends(get_bus)]

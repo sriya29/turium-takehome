@@ -7,7 +7,7 @@ Checks:
   1. concurrent opposing transfers: no negative balance, money conserved
   2. idempotency: replay returns the original, payload mismatch -> 409,
      20 concurrent requests with one key apply exactly once
-  3. CSV batch: invalid rows reported, error CSV downloadable, ledger reconciles
+  3. CSV batch: invalid rows reported, error CSV downloadable, every account reconciles with its transfers
   4. stale re-upload (older updated_at) changes nothing
   5. pagination while a batch is ingesting: no duplicates, no skipped rows
   6. analytics thundering herd: 100 cold requests -> ~1 DB query
@@ -19,12 +19,18 @@ Checks:
      rows; the batch still succeeds
  10. within one file the newest row for an external_ref wins, even across
      ingest chunks
- 11. (--chaos) kill -9 the worker mid-batch, restart it, verify no double
+ 11. orchestration + observability: the batch ran as a Temporal workflow,
+     live progress arrived over SSE (NATS JetStream), Prometheus scrapes
+     every process, and one trace spans api -> worker -> dispatcher
+ 12. (--chaos) kill -9 the worker mid-batch, restart it, verify no double
      payouts / double debits
+ 13. (--chaos) NATS down, then Temporal down: uploads still complete (via
+     the reconciler / durable workflow start) once each is back
 """
 
 import argparse
 import concurrent.futures as cf
+import threading
 import csv
 import io
 import json
@@ -33,11 +39,15 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE = "http://localhost:8000"
+TEMPORAL_UI = "http://localhost:8233"
+JAEGER = "http://localhost:16686"
+PROMETHEUS = "http://localhost:9090"
 FAILURES: list[str] = []
 
 
@@ -106,13 +116,50 @@ def treasury(tenant: str) -> int:
 
 def invariants(label: str) -> None:
     inv = get("/system/invariants")
-    check(inv["ok"], f"{label}: system invariants hold (total {inv['total_balance_cents']} == minted "
-                     f"{inv['total_minted_cents']}, ledger mismatches {len(inv['ledger_mismatches'])}, "
-                     f"duplicate payouts {inv['duplicate_payouts']})")
+    check(inv["ok"], f"{label}: system invariants hold (total {inv['total_balance_cents']} == opening "
+                     f"{inv['total_minted_cents']}, account mismatches {len(inv['account_mismatches'])}, "
+                     f"payouts paid != settled {inv['payout_transfer_mismatches']})")
 
 
 def compose(*args: str) -> None:
     subprocess.run(["docker", "compose", *args], cwd=ROOT, check=True)
+
+
+def get_url(url: str, timeout: float = 10):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def workflow_status(batch_id: str) -> str | None:
+    try:
+        info = get_url(f"{TEMPORAL_UI}/api/v1/namespaces/default/workflows/batch-{batch_id}")
+        return info["workflowExecutionInfo"]["status"].removeprefix("WORKFLOW_EXECUTION_STATUS_")
+    except Exception:
+        return None
+
+
+class SseListener(threading.Thread):
+    """Collects (event, data) from GET /tenants/:id/events in the background."""
+
+    def __init__(self, tenant: str, seconds: float) -> None:
+        super().__init__(daemon=True)
+        self.tenant, self.seconds, self.events = tenant, seconds, []
+        self.connected = threading.Event()
+
+    def run(self) -> None:
+        deadline = time.time() + self.seconds
+        try:
+            with urllib.request.urlopen(f"{BASE}/tenants/{self.tenant}/events", timeout=20) as r:
+                self.connected.set()
+                event = None
+                while time.time() < deadline:
+                    line = r.readline().decode().rstrip("\n")
+                    if line.startswith("event: "):
+                        event = line[7:]
+                    elif line.startswith("data: ") and event:
+                        self.events.append((event, json.loads(line[6:])))
+        except Exception:
+            self.connected.set()
 
 
 # -------------------------------------------------------------------- tests
@@ -157,25 +204,26 @@ def test_batch_and_stale(tmp: str) -> str:
     status2, b2, h2 = upload_csv("acme", path, key)
     check(status2 == 202 and b2["id"] == b["id"], "re-sent upload with same Idempotency-Key returns the same batch")
     done = wait_batch(b["id"])
-    accounted = done["rows_invalid"] + done["rows_skipped"] + done["payouts_created"] + done["payouts_updated"]
     check(done["rows_processed"] == done["rows_total"] == 20_000, "all rows processed")
-    check(accounted == done["rows_total"], f"every row accounted for (invalid+skipped+created+updated = {accounted})")
-    check(done["rows_invalid"] > 0 and done["rows_skipped"] > 0, f"invalid ({done['rows_invalid']}) and skipped ({done['rows_skipped']}) rows reported")
-    check(done["failed_count"] > 0, f"unknown recipients -> FAILED payouts ({done['failed_count']})")
     _, report, _ = http("GET", f"/payout-batches/{b['id']}/errors.csv")
-    lines = list(csv.reader(io.StringIO(report.decode())))
-    check(len(lines) - 1 == done["rows_invalid"] + done["rows_skipped"], f"error CSV has {len(lines) - 1} rows")
-    check(t0 - treasury("acme") == done["settled_volume_cents"], "treasury debited exactly the settled volume")
+    lines = list(csv.reader(io.StringIO(report.decode())))[1:]
+    reasons = " ".join(r[1] for r in lines)
+    check(len(lines) == done["rows_failed"] > 0, f"error CSV has one line per failed row ({len(lines)} == {done['rows_failed']})")
+    check("duplicate" in reasons and "amount_cents" in reasons, "error CSV explains invalid and duplicate rows")
+    failed = get("/tenants/acme/payouts?status=FAILED&limit=1")["items"]
+    check(bool(failed) and failed[0]["failure_reason"] == "recipient_not_found", "unknown recipients -> FAILED payouts")
+    check(treasury("acme") < t0, f"treasury paid out {t0 - treasury('acme')} cents")
     invariants("after batch")
-    check(reconciles(done), "batch counters reconcile (settled + failed == created + adopted - moved out)")
 
     stale = os.path.join(tmp, f"{prefix}-stale.csv")
     gen_csv(stale, 20_000, prefix, shift_hours=-24)
     t1 = treasury("acme")
     _, sb, _ = upload_csv("acme", stale)
     sdone = wait_batch(sb["id"])
-    check(sdone["payouts_created"] == 0 and sdone["payouts_updated"] == 0,
-          f"stale re-upload created/updated nothing (created {sdone['payouts_created']}, updated {sdone['payouts_updated']})")
+    check(sdone["rows_failed"] == sdone["rows_total"],
+          f"stale re-upload rejected every row ({sdone['rows_failed']}/{sdone['rows_total']})")
+    _, report, _ = http("GET", f"/payout-batches/{sb['id']}/errors.csv")
+    check("stale:" in report.decode(), "rows reported as stale in the error CSV")
     check(treasury("acme") == t1, "stale re-upload moved no money")
     return prefix
 
@@ -184,7 +232,7 @@ def test_pagination_during_ingest(tmp: str) -> None:
     section("Keyset pagination while a batch is ingesting")
     prefix = f"p{uuid.uuid4().hex[:6]}"
     path = os.path.join(tmp, f"{prefix}.csv")
-    gen_csv(path, 60_000, prefix, seed=11)
+    gen_csv(path, 150_000, prefix, seed=11)
     first = get("/tenants/acme/payouts?limit=1")["items"]
     start_before = (first[0]["id"] + 1) if first else None
     _, b, _ = upload_csv("acme", path)
@@ -272,10 +320,6 @@ def test_webhooks() -> None:
     http("PUT", "/mock-webhook/globex/mode", {"mode": "ok"})
 
 
-def reconciles(b: dict) -> bool:
-    return b["settled_count"] + b["failed_count"] == b["payouts_created"] + b["payouts_adopted"] - b["payouts_moved_out"]
-
-
 def test_malformed_lines(tmp: str) -> None:
     section("Malformed CSV lines never fail the batch")
     prefix = f"m{uuid.uuid4().hex[:6]}"
@@ -297,8 +341,8 @@ def test_malformed_lines(tmp: str) -> None:
         return
     done = wait_batch(b["id"])
     check(done["rows_total"] == 5, f"each physical line is one row, nothing swallowed (rows_total {done['rows_total']})")
-    check(done["payouts_created"] == 2 and done["rows_invalid"] == 3,
-          f"good rows applied, bad rows reported (created {done['payouts_created']}, invalid {done['rows_invalid']})")
+    ok = [get(f"/tenants/acme/payouts?external_ref={prefix}-ok-{i}")["items"] for i in (1, 2)]
+    check(done["rows_failed"] == 3 and all(ok), f"good rows applied, bad rows reported ({done['rows_failed']} failed)")
     _, report, _ = http("GET", f"/payout-batches/{b['id']}/errors.csv")
     bad_lines = {int(r[0]) for r in list(csv.reader(io.StringIO(report.decode())))[1:]}
     check(bad_lines == {3, 4, 5}, f"error CSV lists lines 3, 4 and 5 ({sorted(bad_lines)})")
@@ -325,7 +369,6 @@ def test_newest_row_wins_in_file(tmp: str) -> None:
     _, report, _ = http("GET", f"/payout-batches/{b['id']}/errors.csv")
     finalized_skips = [r for r in csv.reader(io.StringIO(report.decode())) if "finalized payouts are immutable" in "".join(r)]
     check(not finalized_skips, f"no row in the file lost to an already-settled older row ({len(finalized_skips)})")
-    check(reconciles(done), "batch counters reconcile (settled + failed == created + adopted - moved out)")
 
 
 def test_webhook_ordering(tmp: str) -> None:
@@ -349,9 +392,10 @@ def test_webhook_ordering(tmp: str) -> None:
         time.sleep(1)
     r1 = get("/tenants/acme/webhooks/stats")
     delta = lambda k: r1["receiver"].get(k, 0) - r0["receiver"].get(k, 0)  # noqa: E731
-    expected = 2 * done["payouts_created"]  # CREATED + SETTLED/FAILED per payout
-    check(r1["dead"] == r0["dead"], f"nothing dead-lettered ({r1['dead'] - r0['dead']})")
-    check(delta("applied") == expected, f"receiver applied every event once ({delta('applied')}/{expected})")
+    check(done["status"] == "COMPLETED", "batch completed during the outage")
+    check(r1["dead"] == r0["dead"] and r1["queued"] == r1["retrying"] == 0,
+          f"every event delivered after recovery, nothing dead-lettered ({r1['dead'] - r0['dead']} dead)")
+    check(delta("applied") > 0, f"receiver applied {delta('applied')} events")
     check(delta("ignored_stale") == 0, f"no event arrived after a newer version of its payout ({delta('ignored_stale')})")
 
 
@@ -364,23 +408,95 @@ def test_chaos(tmp: str) -> None:
     _, b, _ = upload_csv("globex", path)
     while True:
         st = get(f"/payout-batches/{b['id']}")
-        if st["rows_processed"] >= 30_000 or st["status"] not in ("QUEUED", "INGESTING"):
+        if st["rows_processed"] >= 30_000 or st["status"] not in ("QUEUED", "PROCESSING"):
             break
         time.sleep(0.2)
     compose("kill", "-s", "SIGKILL", "worker")
     killed_at = get(f"/payout-batches/{b['id']}")
-    print(f"  worker killed at rows_processed={killed_at['rows_processed']} settled={killed_at['settled_count']}")
+    print(f"  worker killed at rows_processed={killed_at['rows_processed']}")
     time.sleep(3)
     frozen = get(f"/payout-batches/{b['id']}")
     check(frozen["rows_processed"] == killed_at["rows_processed"], "progress froze while worker was dead")
     compose("start", "worker")
     done = wait_batch(b["id"])
-    accounted = done["rows_invalid"] + done["rows_skipped"] + done["payouts_created"] + done["payouts_updated"]
     check(done["rows_processed"] == done["rows_total"], f"batch resumed and finished ({done['rows_processed']}/{done['rows_total']})")
-    check(accounted == done["rows_total"], "every row applied exactly once (counters add up)")
-    check(t0 - treasury("globex") == done["settled_volume_cents"], "no double debit: treasury delta == settled volume")
-    check(reconciles(done), "batch counters reconcile after the crash")
-    invariants("after crash recovery")
+    check(treasury("globex") < t0, "settlement ran after the restart")
+    # The audit proves no double debit: every account's balance equals its
+    # opening balance plus its transfers, and every SETTLED payout has
+    # exactly one PAYOUT transfer (a unique index also forbids a second).
+    invariants("after crash recovery (no double debit, no double payout)")
+
+
+def test_orchestration_and_observability(tmp: str) -> None:
+    section("Temporal workflow, live events (NATS), metrics, cross-service trace")
+    prefix = f"o{uuid.uuid4().hex[:6]}"
+    path = os.path.join(tmp, f"{prefix}.csv")
+    gen_csv(path, 3000, prefix, seed=5)
+    wait_webhook_queue_drained("acme")  # the sampled deliveries must not queue behind an earlier batch's backlog
+    sse = SseListener("acme", seconds=60)
+    sse.start()
+    sse.connected.wait(10)
+    _, b, _ = upload_csv("acme", path)
+    done = wait_batch(b["id"], timeout=120)
+    check(done["status"] == "COMPLETED", "batch completed")
+    check(workflow_status(b["id"]) == "COMPLETED", f"Temporal workflow batch-{b['id'][:8]} COMPLETED")
+
+    deadline = time.time() + 10
+    while time.time() < deadline and not any(e == "batch" and d.get("id") == b["id"] and d.get("status") == "COMPLETED"
+                                             for e, d in sse.events):
+        time.sleep(0.5)
+    mine = [d for e, d in sse.events if e == "batch" and d.get("id") == b["id"]]
+    check(any(d["status"] == "COMPLETED" for d in mine),
+          f"live progress pushed over SSE / NATS JetStream ({len(mine)} batch events, last {mine[-1]['status'] if mine else None})")
+    check(any(e == "webhooks" for e, _ in sse.events), "live webhook delivery summaries pushed over SSE")
+
+    metrics = http("GET", "/metrics")[1].decode()
+    check("pulsepay_http_requests_total" in metrics, "api exposes Prometheus metrics")
+    try:
+        targets = get_url(f"{PROMETHEUS}/api/v1/targets")["data"]["activeTargets"]
+        health = {t["labels"]["job"]: t["health"] for t in targets}
+        check(all(health.get(j) == "up" for j in ("api", "worker", "dispatcher")), f"Prometheus scrapes every process {health}")
+        q = get_url(f"{PROMETHEUS}/api/v1/query?query=sum(pulsepay_batch_rows_total)")["data"]["result"]
+        check(bool(q) and float(q[0]["value"][1]) > 0, "worker metrics reach Prometheus (pulsepay_batch_rows_total)")
+    except Exception as e:
+        check(False, f"Prometheus reachable at {PROMETHEUS} ({e})")
+
+    # One trace: upload request (api) -> NATS -> workflow + activities (worker) -> delivery (dispatcher) -> receiver (api)
+    services: set[str] = set()
+    deadline = time.time() + 30
+    while time.time() < deadline and not {"pulsepay-api", "pulsepay-worker", "pulsepay-dispatcher"} <= services:
+        time.sleep(2)
+        try:
+            tags = urllib.parse.quote(json.dumps({"batch_id": b["id"]}))
+            found = get_url(f"{JAEGER}/api/traces?service=pulsepay-worker&operation=batch.uploaded%20receive&tags={tags}&limit=1")["data"]
+            if found:
+                t = get_url(f"{JAEGER}/api/traces/{found[0]['traceID']}")["data"][0]
+                services = {p["serviceName"] for p in t["processes"].values()}
+        except Exception:
+            pass
+    check({"pulsepay-api", "pulsepay-worker", "pulsepay-dispatcher"} <= services,
+          f"one trace spans api -> worker -> dispatcher ({sorted(services)})")
+
+
+def test_infra_outages(tmp: str) -> None:
+    section("CHAOS: event bus and orchestrator outages")
+    for service, label in (("nats", "NATS down: the reconciler starts the workflow from Postgres"),
+                           ("temporal", "Temporal down: the batch waits, then runs when it is back")):
+        prefix = f"{service[0]}{uuid.uuid4().hex[:6]}"
+        path = os.path.join(tmp, f"{prefix}.csv")
+        gen_csv(path, 2000, prefix, seed=11)
+        compose("stop", service)
+        try:
+            status, b, _ = upload_csv("acme", path)
+            check(status == 202, f"{service} down: upload still accepted ({status})")
+            if service == "temporal":
+                time.sleep(5)
+                check(get(f"/payout-batches/{b['id']}")["status"] == "QUEUED", "temporal down: batch waits in QUEUED")
+        finally:
+            compose("start", service)
+        done = wait_batch(b["id"], timeout=180)
+        check(done["status"] == "COMPLETED", label)
+    invariants("after infrastructure outages")
 
 
 def main() -> None:
@@ -388,13 +504,19 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default=BASE)
     ap.add_argument("--chaos", action="store_true", help="also kill the worker container mid-batch (needs docker)")
-    ap.add_argument("--only", help="comma-separated subset: transfers,idem,analytics,webhooks,ordering,malformed,batch,newest,paging,chaos")
+    ap.add_argument("--only", help="comma-separated subset: transfers,idem,analytics,webhooks,ordering,malformed,"
+                                   "batch,newest,paging,observability,chaos,outages")
+    ap.add_argument("--temporal-ui", default=TEMPORAL_UI)
+    ap.add_argument("--jaeger", default=JAEGER)
+    ap.add_argument("--prometheus", default=PROMETHEUS)
     args = ap.parse_args()
     BASE = args.base.rstrip("/")
+    globals().update(TEMPORAL_UI=args.temporal_ui, JAEGER=args.jaeger, PROMETHEUS=args.prometheus)
     tmp = os.path.join(ROOT, "data", "verify")
     os.makedirs(tmp, exist_ok=True)
 
     tests = {
+        "observability": lambda: test_orchestration_and_observability(tmp),
         "transfers": test_transfers,
         "idem": test_idempotency_race,
         "analytics": test_analytics,
@@ -405,8 +527,10 @@ def main() -> None:
         "newest": lambda: test_newest_row_wins_in_file(tmp),
         "paging": lambda: test_pagination_during_ingest(tmp),
         "chaos": lambda: test_chaos(tmp),
+        "outages": lambda: test_infra_outages(tmp),
     }
-    selected = args.only.split(",") if args.only else [k for k in tests if k != "chaos" or args.chaos]
+    chaos_only = ("chaos", "outages")
+    selected = args.only.split(",") if args.only else [k for k in tests if k not in chaos_only or args.chaos]
     get("/health")
     for name in selected:
         try:

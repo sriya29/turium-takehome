@@ -1,6 +1,7 @@
 """Pure business rules, kept free of I/O so they are trivially unit-testable."""
 
 import base64
+import csv
 import hashlib
 import hmac
 import json
@@ -28,6 +29,33 @@ def platform_fee(amount_cents: int) -> int:
 # ---------------------------------------------------------------- CSV rows
 
 CSV_COLUMNS = ("external_ref", "recipient_account_id", "amount_cents", "updated_at")
+# A valid line is ~250 characters at most; anything far longer is rejected
+# (and stored truncated, so one bad line can't bloat the database).
+MAX_LINE_CHARS = 1000
+
+
+def clean_raw_line(line: str) -> str:
+    """What the upload stores for one physical line. NUL cannot be stored in
+    Postgres TEXT; U+FFFD keeps the line visibly corrupt (validation rejects
+    it) instead of silently "repairing" it."""
+    return line.rstrip("\r\n").replace("\x00", "\ufffd")[: MAX_LINE_CHARS + 1]
+
+
+def parse_line(line: str) -> list[str]:
+    """Split ONE physical CSV line into fields, never more. Payout files don't
+    need multi-line quoted fields, so a malformed line (unclosed quote, stray
+    NUL, huge field) stays one invalid row instead of swallowing the rest of
+    the file."""
+    if '"' not in line:
+        return line.split(",")
+    try:
+        return next(csv.reader([line], strict=False), [])
+    except csv.Error:
+        return [line]
+
+
+def is_header(line: str) -> bool:
+    return [f.strip().lower().lstrip("\ufeff") for f in parse_line(line)] == list(CSV_COLUMNS)
 
 
 @dataclass(frozen=True)
@@ -78,6 +106,15 @@ def validate_row(line_no: int, col_count: int, external_ref: str | None, recipie
     if amount_cents <= 0 or amount_cents > MAX_AMOUNT_CENTS:
         raise RowError(f"amount_cents out of range: {amount_cents}")
     return PayoutRow(line_no, external_ref, recipient, amount_cents, parse_timestamp(updated_at or ""))
+
+
+def validate_line(line_no: int, raw: str) -> PayoutRow:
+    """Parse and validate one stored CSV line, or raise RowError."""
+    if len(raw) > MAX_LINE_CHARS:
+        raise RowError(f"line is longer than {MAX_LINE_CHARS} characters")
+    f = parse_line(raw)
+    padded = (f + [None] * len(CSV_COLUMNS))[: len(CSV_COLUMNS)]
+    return validate_row(line_no, len(f), *padded)
 
 
 def dedupe_latest(rows: list[PayoutRow]) -> tuple[list[PayoutRow], list[PayoutRow]]:

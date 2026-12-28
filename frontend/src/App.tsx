@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, money, num, post, put } from "./api";
+import { useLiveEvents } from "./live";
 
 type Tenant = { id: string; name: string; treasury_balance_cents: number; mock_mode: string };
 
@@ -43,6 +44,12 @@ export default function App() {
         <span className="muted">
           Treasury: {money(tenants.data?.find((t) => t.id === tenant)?.treasury_balance_cents)}
         </span>
+        <nav className="links muted small">
+          <a href={`${location.protocol}//${location.hostname}:8233`} target="_blank">Temporal</a>
+          <a href={`${location.protocol}//${location.hostname}:16686`} target="_blank">Jaeger</a>
+          <a href={`${location.protocol}//${location.hostname}:9090`} target="_blank">Prometheus</a>
+          <a href="/docs" target="_blank">API docs</a>
+        </nav>
       </header>
       <main>
         <section className="col">
@@ -81,7 +88,11 @@ function BatchUpload({ tenant }: { tenant: string }) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
-  const batches = usePoll<any[]>(() => api(`/tenants/${tenant}/payout-batches?limit=5`), 1000, [tenant]);
+  // Live progress snapshots from the worker (via NATS); polling is the fallback.
+  const [liveBatches, setLiveBatches] = useState<Record<string, any>>({});
+  const live = useLiveEvents(tenant, "batch", (b) => setLiveBatches((m) => ({ ...m, [b.id]: b })));
+  const batches = usePoll<any[]>(() => api(`/tenants/${tenant}/payout-batches?limit=5`), live ? 5000 : 1000, [tenant, live]);
+  const rows = (batches.data ?? []).map((b) => newest(b, liveBatches[b.id]));
 
   async function upload() {
     const f = fileRef.current?.files?.[0];
@@ -107,13 +118,13 @@ function BatchUpload({ tenant }: { tenant: string }) {
 
   return (
     <div className="card">
-      <h2>Batch upload</h2>
+      <h2>Batch upload <LiveBadge live={live} /></h2>
       <div className="row">
         <input type="file" accept=".csv,text/csv" ref={fileRef} />
         <button disabled={busy} onClick={upload}>Upload CSV</button>
       </div>
       {msg && <p className="muted">{msg}</p>}
-      {(batches.data ?? []).map((b) => (
+      {rows.map((b) => (
         <div key={b.id} className="batch">
           <div className="row between">
             <code>{b.id.slice(0, 8)}</code>
@@ -123,20 +134,31 @@ function BatchUpload({ tenant }: { tenant: string }) {
           <div className="bar"><div style={{ width: `${b.progress * 100}%` }} /></div>
           <div className="grid4">
             <Stat label="processed" value={`${num(b.rows_processed)} / ${num(b.rows_total)}`} />
-            <Stat label="throughput" value={`${num(Math.round(b.ingest_rows_per_second))} rows/s`} />
-            <Stat label="invalid" value={num(b.rows_invalid)} />
-            <Stat label="skipped (stale/dup)" value={num(b.rows_skipped)} />
-            <Stat label="created / updated" value={`${num(b.payouts_created)} / ${num(b.payouts_updated)}`} />
-            <Stat label="settled" value={num(b.settled_count)} />
-            <Stat label="failed" value={num(b.failed_count)} />
-            <Stat label="volume" value={money(b.settled_volume_cents)} />
+            <Stat label="throughput" value={`${num(Math.round(b.rows_per_second))} rows/s`} />
+            <Stat label="errors (invalid / stale / duplicate)" value={num(b.rows_failed)} />
           </div>
-          {b.rows_invalid + b.rows_skipped > 0 && (
+          {b.rows_failed > 0 && (
             <a href={`/payout-batches/${b.id}/errors.csv`}>Download error report CSV</a>
           )}
         </div>
       ))}
     </div>
+  );
+}
+
+const STAGE = ["QUEUED", "PROCESSING", "SETTLING", "COMPLETED"];
+// A polled row and a live snapshot can arrive in either order: keep the more advanced one.
+function newest(polled: any, live?: any) {
+  if (!live) return polled;
+  const rank = (b: any) => STAGE.indexOf(b.status) * 1e9 + b.rows_processed;
+  return rank(live) >= rank(polled) ? live : polled;
+}
+
+function LiveBadge({ live }: { live: boolean }) {
+  return (
+    <span className={`pill small ${live ? "ok" : ""}`} title={live ? "updates pushed via NATS JetStream (SSE)" : "polling"}>
+      {live ? "● live" : "polling"}
+    </span>
   );
 }
 
@@ -192,8 +214,20 @@ function Webhooks({ tenants }: { tenants: Tenant[] }) {
   );
 }
 
+const atLeast = (n: number, cap: number) => (n >= cap ? `${num(cap)}+` : num(n));
+
 function TenantWebhooks({ tenant }: { tenant: string }) {
-  const stats = usePoll<any>(() => api(`/tenants/${tenant}/webhooks/stats`), 1500, [tenant]);
+  const [live, setLive] = useState(false);
+  const stats = usePoll<any>(() => api(`/tenants/${tenant}/webhooks/stats`), live ? 5000 : 1500, [tenant, live]);
+  // Delivery summaries arrive every ~0.5s while busy; refresh at most once a second.
+  const lastRefresh = useRef(0);
+  const isLive = useLiveEvents(tenant, "webhooks", () => {
+    if (Date.now() - lastRefresh.current > 1000) {
+      lastRefresh.current = Date.now();
+      stats.refresh();
+    }
+  });
+  useEffect(() => setLive(isLive), [isLive]);
   const dead = usePoll<any[]>(() => api(`/tenants/${tenant}/webhooks/dead?limit=10`), 3000, [tenant]);
   const s = stats.data;
 
@@ -222,12 +256,10 @@ function TenantWebhooks({ tenant }: { tenant: string }) {
       </div>
       {s && (
         <div className="grid4">
-          <Stat label="queued" value={num(s.queued)} />
-          <Stat label="retrying" value={num(s.retrying)} />
-          <Stat label="dead" value={num(s.dead)} />
+          <Stat label="queued" value={atLeast(s.queued, s.count_cap)} />
+          <Stat label="retrying" value={atLeast(s.retrying, s.count_cap)} />
+          <Stat label="dead" value={atLeast(s.dead, s.count_cap)} />
           <Stat label="latency p50 / p95" value={`${s.latency_ms.p50 ?? "—"} / ${s.latency_ms.p95 ?? "—"} ms`} />
-          <Stat label="delivered" value={num(s.outcomes.delivered ?? 0)} />
-          <Stat label="retries scheduled" value={num(s.outcomes.retry ?? 0)} />
           <Stat label="receiver applied" value={num(s.receiver.applied ?? 0)} />
           <Stat label="receiver ignored stale" value={num(s.receiver.ignored_stale ?? 0)} />
         </div>

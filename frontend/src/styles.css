@@ -44,3 +44,6 @@ th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid #eef0f2; w
 th { color: #656d76; font-weight: 600; }
 pre { background: #f6f8fa; padding: 8px; border-radius: 6px; font-size: 12px; max-height: 320px; overflow: auto; }
 code { font-size: 12px; }
+.links { display: flex; gap: 12px; margin-left: auto; }
+.links a { color: inherit; }
+.pill.small { font-size: 11px; padding: 1px 8px; vertical-align: middle; }

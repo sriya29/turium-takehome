@@ -10,9 +10,8 @@
    other replicas keep serving stale data or wait for the winner's result.
 3. Process-local single flight: concurrent requests inside one replica share
    one in-flight future, so they don't even race for the Redis lock.
-4. The query itself reads the hourly rollup (payout_stats_hourly) that
-   settlement maintains transactionally: ~25 buckets x recipients, not a
-   scan over every payout of the last 24h.
+4. The query reads finalized payouts of the last 24h through a covering
+   index (payouts_analytics_idx), so it never touches the table heap.
 
 Net effect: at most one aggregate query per tenant per freshness window,
 however many people are refreshing.
@@ -28,6 +27,7 @@ import redis.asyncio as aioredis
 
 from pulsepay.config import settings
 from pulsepay.infra import setup_logging
+from pulsepay.metrics import ANALYTICS_DB_QUERIES
 
 logger = setup_logging("analytics")
 
@@ -47,11 +47,11 @@ class AnalyticsService:
         self._background: set[asyncio.Task] = set()
 
     @staticmethod
-    def _key(tenant_id: str) -> str:
+    def cache_key(tenant_id: str) -> str:
         return f"analytics:v1:{tenant_id}"
 
     async def get(self, tenant_id: str) -> dict:
-        raw = await self._redis.get(self._key(tenant_id))
+        raw = await self._redis.get(self.cache_key(tenant_id))
         if raw:
             data = json.loads(raw)
             age = time.time() - data["computed_at_epoch"]
@@ -94,11 +94,11 @@ class AnalyticsService:
             del self._inflight[tenant_id]
 
     async def _refresh_cluster_wide(self, tenant_id: str) -> dict:
-        lock_key, token = f"lock:{self._key(tenant_id)}", uuid.uuid4().hex
+        lock_key, token = f"lock:{self.cache_key(tenant_id)}", uuid.uuid4().hex
         if await self._redis.set(lock_key, token, nx=True, ex=10):
             try:
                 data = await self._compute(tenant_id)
-                await self._redis.set(self._key(tenant_id), json.dumps(data),
+                await self._redis.set(self.cache_key(tenant_id), json.dumps(data),
                                       ex=settings.analytics_max_stale_seconds)
                 return data
             finally:
@@ -107,7 +107,7 @@ class AnalyticsService:
         started = time.time()
         for _ in range(100):
             await asyncio.sleep(0.05)
-            raw = await self._redis.get(self._key(tenant_id))
+            raw = await self._redis.get(self.cache_key(tenant_id))
             if raw:
                 data = json.loads(raw)
                 if data["computed_at_epoch"] >= started - settings.analytics_fresh_seconds:
@@ -116,27 +116,27 @@ class AnalyticsService:
 
     async def _compute(self, tenant_id: str) -> dict:
         await self._redis.incr(DB_QUERY_COUNTER)
+        ANALYTICS_DB_QUERIES.inc()
         started = time.perf_counter()
         async with self._pool.acquire() as conn:
-            # Hour-granular window: buckets starting within the last 24h
-            # (plus the bucket in progress 24h ago).
+            # Exact 24h window over finalized payouts (updated_at is when a
+            # payout became SETTLED or FAILED; final payouts never change).
             totals = await conn.fetchrow(
                 """
-                SELECT COALESCE(SUM(settled_volume_cents), 0)::bigint AS volume,
-                       COALESCE(SUM(settled_count), 0)::bigint AS settled,
-                       COALESCE(SUM(failed_count), 0)::bigint AS failed
-                  FROM payout_stats_hourly
-                 WHERE tenant_id = $1 AND hour >= date_trunc('hour', now() - interval '24 hours')
+                SELECT COALESCE(SUM(amount_cents) FILTER (WHERE status = 'SETTLED'), 0)::bigint AS volume,
+                       COUNT(*) FILTER (WHERE status = 'SETTLED') AS settled,
+                       COUNT(*) FILTER (WHERE status = 'FAILED') AS failed
+                  FROM payouts
+                 WHERE tenant_id = $1 AND status <> 'CREATED' AND updated_at >= now() - interval '24 hours'
                 """,
                 tenant_id,
             )
             top = await conn.fetch(
                 """
-                SELECT recipient_account_id, SUM(settled_volume_cents)::bigint AS volume, SUM(settled_count)::bigint AS payouts
-                  FROM payout_stats_hourly
-                 WHERE tenant_id = $1 AND hour >= date_trunc('hour', now() - interval '24 hours')
+                SELECT recipient_account_id, SUM(amount_cents)::bigint AS volume, COUNT(*) AS payouts
+                  FROM payouts
+                 WHERE tenant_id = $1 AND status = 'SETTLED' AND status <> 'CREATED' AND updated_at >= now() - interval '24 hours'
                  GROUP BY recipient_account_id
-                HAVING SUM(settled_count) > 0
                  ORDER BY volume DESC
                  LIMIT 10
                 """,

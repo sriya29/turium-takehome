@@ -22,6 +22,14 @@ Reliability:
     is marked SUPERSEDED instead of being sent. A delayed retry can therefore
     never roll a receiver back to an older state. Payloads also carry the
     version, and the mock receiver ignores lower ones (belt and braces).
+
+Wake-ups: after committing new events, the worker (and the API, for replays)
+publishes `events.<tenant>.outbox` on NATS; every dispatcher replica wakes
+that tenant's lane at once. Without NATS, lanes fall back to a 1s poll.
+
+Observability: Prometheus counters/histograms per tenant and outcome; events
+that carry a trace context get a `webhook.deliver` span and send
+`traceparent` to the receiver, so the trace continues into it.
 """
 
 import asyncio
@@ -31,25 +39,34 @@ import time
 
 import asyncpg
 import aiohttp
-import redis.asyncio as aioredis
 
+from nats.aio.msg import Msg
+from opentelemetry import trace
+from opentelemetry.trace import SpanKind, Status, StatusCode
+
+from pulsepay import metrics
+from pulsepay.bus import EventBus, ui_subject
 from pulsepay.config import settings
 from pulsepay.domain import backoff_seconds, is_retryable_status, sign_webhook
-from pulsepay.infra import create_pool, create_redis, log, setup_logging
+from pulsepay.infra import create_pool, log, setup_logging
+from pulsepay.telemetry import context_from_traceparent, inject, setup_tracing, tracer
 
 logger = setup_logging("dispatcher")
-
-LATENCY_SAMPLES = 500
+_tracer = tracer("pulsepay.dispatcher")
+UI_SUMMARY_SECONDS = 0.5
 
 
 class TenantLane:
-    def __init__(self, tenant_id: str, pool: asyncpg.Pool, redis: aioredis.Redis, http: aiohttp.ClientSession) -> None:
+    def __init__(self, tenant_id: str, pool: asyncpg.Pool, http: aiohttp.ClientSession, bus: EventBus) -> None:
         self.tenant_id = tenant_id
         self.pool = pool
-        self.redis = redis
         self.http = http
+        self.bus = bus
+        self.wake = asyncio.Event()
         self.inflight: set[asyncio.Task] = set()
         self.results: list[tuple] = []  # (event_id, attempts, status, error, latency_ms)
+        self._summary = {"delivered": 0, "retrying": 0, "dead": 0}
+        self._summary_at = 0.0
 
     async def _tenant_config(self) -> tuple[str, str]:
         row = await self.pool.fetchrow("SELECT webhook_url, webhook_secret FROM tenants WHERE id = $1", self.tenant_id)
@@ -67,7 +84,7 @@ class TenantLane:
                     ORDER BY c.next_attempt_at, c.id
                     LIMIT $2
                     FOR UPDATE SKIP LOCKED)
-            RETURNING e.id, e.payout_id, e.payout_version, e.event_type, e.payload, e.attempts
+            RETURNING e.id, e.payout_id, e.payout_version, e.payload, e.attempts, e.trace_context
             """,
             self.tenant_id, limit, lease,
         )
@@ -132,6 +149,13 @@ class TenantLane:
             "X-PulsePay-Event-Id": str(event["id"]),
             "X-PulsePay-Signature": sign_webhook(secret, ts, body),
         }
+        parent = context_from_traceparent(event["trace_context"])
+        span = None
+        if parent is not None:  # a sampled event: trace this delivery and pass the trace on to the receiver
+            span = _tracer.start_span("webhook.deliver", context=parent, kind=SpanKind.CLIENT, attributes={
+                "tenant": self.tenant_id, "event_id": event["id"], "attempt": event["attempts"], "url": url})
+            with trace.use_span(span, end_on_exit=False):
+                inject(headers)
         started = time.monotonic()
         status, error = None, None
         try:
@@ -144,7 +168,17 @@ class TenantLane:
             error = "timeout"
         except aiohttp.ClientError as e:
             error = f"{type(e).__name__}: {e}"[:300]
-        self.results.append((event["id"], event["attempts"], status, error, int((time.monotonic() - started) * 1000)))
+        elapsed = time.monotonic() - started
+        metrics.WEBHOOK_LATENCY.labels(self.tenant_id).observe(elapsed)
+        metrics.WEBHOOK_DELIVERIES.labels(self.tenant_id, "ok" if error is None else
+                                          ("timeout" if error == "timeout" else
+                                           f"http_{status}" if status else "connection_error")).inc()
+        if span is not None:
+            span.set_attribute("http.status_code", status or 0)
+            if error:
+                span.set_status(Status(StatusCode.ERROR, error))
+            span.end()
+        self.results.append((event["id"], event["attempts"], status, error, int(elapsed * 1000)))
 
     async def _deliver_safe(self, event: asyncpg.Record, url: str, secret: str) -> None:
         try:
@@ -177,26 +211,25 @@ class TenantLane:
         async with self.pool.acquire() as conn:
             if delivered:
                 await conn.execute(
-                    "UPDATE webhook_events w SET status = 'DELIVERED', delivered_at = now(), last_status_code = u.code, "
-                    "last_latency_ms = u.lat, last_error = NULL "
-                    "FROM unnest($1::bigint[], $2::int[], $3::int[]) AS u(id, code, lat) "
+                    "UPDATE webhook_events w SET status = 'DELIVERED', last_latency_ms = u.lat, last_error = NULL "
+                    "FROM unnest($1::bigint[], $2::int[]) AS u(id, lat) "
                     "WHERE w.id = u.id AND w.status = 'PENDING'",
-                    cols(delivered, 0), cols(delivered, 1), cols(delivered, 2))
+                    cols(delivered, 0), cols(delivered, 2))
             if retry:
                 await conn.execute(
                     "UPDATE webhook_events w SET next_attempt_at = now() + make_interval(secs => u.delay), "
-                    "last_status_code = u.code, last_error = u.err, last_latency_ms = u.lat "
-                    "FROM unnest($1::bigint[], $2::float8[], $3::int[], $4::text[], $5::int[]) AS u(id, delay, code, err, lat) "
+                    "last_error = u.err, last_latency_ms = u.lat "
+                    "FROM unnest($1::bigint[], $2::float8[], $3::text[], $4::int[]) AS u(id, delay, err, lat) "
                     "WHERE w.id = u.id AND w.status = 'PENDING'",
-                    cols(retry, 0), cols(retry, 1), cols(retry, 2), cols(retry, 3), cols(retry, 4))
+                    cols(retry, 0), cols(retry, 1), cols(retry, 3), cols(retry, 4))
             if dead:
                 await conn.execute(
-                    "UPDATE webhook_events w SET status = 'DEAD', last_status_code = u.code, last_error = u.err, "
-                    "last_latency_ms = u.lat "
-                    "FROM unnest($1::bigint[], $2::int[], $3::text[], $4::int[]) AS u(id, code, err, lat) "
+                    "UPDATE webhook_events w SET status = 'DEAD', last_error = u.err, last_latency_ms = u.lat "
+                    "FROM unnest($1::bigint[], $2::text[], $3::int[]) AS u(id, err, lat) "
                     "WHERE w.id = u.id AND w.status = 'PENDING'",
-                    cols(dead, 0), cols(dead, 1), cols(dead, 2), cols(dead, 3))
+                    cols(dead, 0), cols(dead, 2), cols(dead, 3))
                 log(logger, "webhooks dead-lettered", tenant=self.tenant_id, count=len(dead), last_error=dead[-1][2])
+                metrics.WEBHOOK_DEAD.labels(self.tenant_id).inc(len(dead))
             finished = cols(delivered, 0) + cols(dead, 0)
             if finished:
                 # Ordering: newer versions of these payouts were held back
@@ -208,15 +241,17 @@ class TenantLane:
                     "AND n.payout_id = f.payout_id AND n.status = 'PENDING' "
                     "AND n.payout_version > f.payout_version AND n.next_attempt_at > now()",
                     finished)
+        await self._publish_summary(len(delivered), len(retry), len(dead))
 
-        pipe = self.redis.pipeline(transaction=False)
-        key = f"wh:lat:{self.tenant_id}"
-        pipe.lpush(key, *[r[4] for r in results[-LATENCY_SAMPLES:]])
-        pipe.ltrim(key, 0, LATENCY_SAMPLES - 1)
-        for outcome, rows in (("delivered", delivered), ("retry", retry), ("dead", dead)):
-            if rows:
-                pipe.hincrby(f"wh:stats:{self.tenant_id}", outcome, len(rows))
-        await pipe.execute()
+    async def _publish_summary(self, delivered: int, retrying: int, dead: int) -> None:
+        """At most every 0.5s per lane: tells dashboards to refresh webhook stats."""
+        for k, v in (("delivered", delivered), ("retrying", retrying), ("dead", dead)):
+            self._summary[k] += v
+        now = time.monotonic()
+        if now - self._summary_at >= UI_SUMMARY_SECONDS:
+            self._summary_at = now
+            summary, self._summary = self._summary, {"delivered": 0, "retrying": 0, "dead": 0}
+            await self.bus.publish_event(ui_subject(self.tenant_id, "webhooks"), summary)
 
     async def _flush_loop(self, stop: asyncio.Event) -> None:
         while not stop.is_set() or self.inflight or self.results:
@@ -243,8 +278,14 @@ class TenantLane:
                                        return_when=asyncio.FIRST_COMPLETED)
                     continue
                 events = await self._claim(free)
+                metrics.WEBHOOK_INFLIGHT.labels(self.tenant_id).set(len(self.inflight))
                 if not events:
-                    await asyncio.sleep(settings.webhook_poll_seconds)
+                    # Idle: sleep until NATS says there is work (or the fallback poll).
+                    self.wake.clear()
+                    try:
+                        await asyncio.wait_for(self.wake.wait(), timeout=settings.webhook_idle_poll_seconds)
+                    except asyncio.TimeoutError:
+                        pass
                     continue
                 skip = await self._superseded(events)
                 skip |= await self._defer_blocked([e for e in events if e["id"] not in skip])
@@ -263,34 +304,60 @@ class TenantLane:
         await flusher
 
 
+class Dispatcher:
+    """Owns the shared HTTP session and starts one TenantLane per tenant,
+    picking up new tenants as they appear."""
+
+    DISCOVERY_SECONDS = 10
+
+    def __init__(self, pool: asyncpg.Pool, bus: EventBus) -> None:
+        self._pool = pool
+        self._bus = bus
+        self._lanes: dict[str, TenantLane] = {}
+        self._tasks: list[asyncio.Task] = []
+
+    async def _on_outbox(self, msg: Msg) -> None:
+        tenant = msg.subject.split(".")[1]  # events.<tenant>.outbox
+        lane = self._lanes.get(tenant)
+        if lane is not None:
+            lane.wake.set()
+
+    async def run(self, stop: asyncio.Event) -> None:
+        connector = aiohttp.TCPConnector(limit=500, limit_per_host=0, ttl_dns_cache=60)
+        timeout = aiohttp.ClientTimeout(total=settings.webhook_timeout_seconds)
+        wakeups = asyncio.create_task(self._bus.subscribe("events.*.outbox", self._on_outbox))
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as http:
+            log(logger, "dispatcher started")
+            while not stop.is_set():
+                try:
+                    for row in await self._pool.fetch("SELECT id FROM tenants"):
+                        if row["id"] not in self._lanes:
+                            lane = TenantLane(row["id"], self._pool, http, self._bus)
+                            self._lanes[row["id"]] = lane
+                            self._tasks.append(asyncio.create_task(lane.run(stop)))
+                except Exception:
+                    logger.exception("tenant discovery failed")
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=self.DISCOVERY_SECONDS)
+                except asyncio.TimeoutError:
+                    pass
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        wakeups.cancel()
+
+
 async def main() -> None:
+    setup_tracing("pulsepay-dispatcher", instrument_asyncpg=False)
+    metrics.serve(settings.metrics_port)
     pool = await create_pool()
-    redis = create_redis()
-    connector = aiohttp.TCPConnector(limit=500, limit_per_host=0, ttl_dns_cache=60)
-    timeout = aiohttp.ClientTimeout(total=settings.webhook_timeout_seconds)
+    bus = EventBus()
+    bus.start()
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
-
-    lanes: dict[str, asyncio.Task] = {}
-    async with aiohttp.ClientSession(connector=connector, timeout=timeout) as http:
-        log(logger, "dispatcher started")
-        while not stop.is_set():
-            try:
-                for row in await pool.fetch("SELECT id FROM tenants"):
-                    if row["id"] not in lanes:
-                        lane = TenantLane(row["id"], pool, redis, http)
-                        lanes[row["id"]] = asyncio.create_task(lane.run(stop))
-            except Exception:
-                logger.exception("tenant discovery failed")
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=10)
-            except asyncio.TimeoutError:
-                pass
-        await asyncio.gather(*lanes.values(), return_exceptions=True)
+    await Dispatcher(pool, bus).run(stop)
+    await bus.close()
     await pool.close()
-    await redis.aclose()
 
 
 if __name__ == "__main__":

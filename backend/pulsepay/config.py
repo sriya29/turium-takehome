@@ -16,6 +16,13 @@ def _float(name: str, default: float) -> float:
 class Settings:
     database_url: str = os.environ.get("DATABASE_URL", "postgresql://pulsepay:pulsepay@localhost:5432/pulsepay")
     redis_url: str = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+    nats_url: str = os.environ.get("NATS_URL", "nats://localhost:4222")
+    temporal_address: str = os.environ.get("TEMPORAL_ADDRESS", "localhost:7233")
+    temporal_task_queue: str = os.environ.get("TEMPORAL_TASK_QUEUE", "pulsepay-batches")
+    # OTLP/HTTP endpoint (Jaeger). Empty = tracing off.
+    otel_endpoint: str = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+    # Port for the worker's / dispatcher's own /metrics (the API serves it on 8000).
+    metrics_port: int = _int("METRICS_PORT", 9100)
 
     # Postgres allows only 25 connections in total, shared by every process:
     # api 8 + worker 4 + dispatcher 4 + migrate 1 = 17, leaving headroom
@@ -26,10 +33,11 @@ class Settings:
     # Worker
     ingest_chunk_rows: int = _int("INGEST_CHUNK_ROWS", 5000)
     settle_chunk_rows: int = _int("SETTLE_CHUNK_ROWS", 1000)
-    batch_lease_seconds: int = _int("BATCH_LEASE_SECONDS", 30)
     worker_poll_seconds: float = _float("WORKER_POLL_SECONDS", 0.5)
-    # Test hook for the crash-recovery demo: artificially slow each chunk.
-    ingest_chunk_delay_seconds: float = _float("INGEST_CHUNK_DELAY_SECONDS", 0.0)
+    # Batch workflows that run activities at the same time (each holds at most one DB connection).
+    worker_max_activities: int = _int("WORKER_MAX_ACTIVITIES", 3)
+    # Safety net: how often the worker makes sure every unfinished batch has a running workflow.
+    reconcile_seconds: float = _float("RECONCILE_SECONDS", 15.0)
 
     # Webhooks
     webhook_timeout_seconds: float = _float("WEBHOOK_TIMEOUT_SECONDS", 15.0)
@@ -38,13 +46,13 @@ class Settings:
     webhook_backoff_max_seconds: float = _float("WEBHOOK_BACKOFF_MAX_SECONDS", 120.0)
     webhook_tenant_concurrency: int = _int("WEBHOOK_TENANT_CONCURRENCY", 50)
     webhook_poll_seconds: float = _float("WEBHOOK_POLL_SECONDS", 0.25)
+    # An idle lane is woken by a NATS message; this poll only catches due retries and missed wake-ups.
+    webhook_idle_poll_seconds: float = _float("WEBHOOK_IDLE_POLL_SECONDS", 1.0)
 
     # Analytics cache
     analytics_fresh_seconds: float = _float("ANALYTICS_FRESH_SECONDS", 3.0)
     analytics_max_stale_seconds: int = _int("ANALYTICS_MAX_STALE_SECONDS", 300)
 
-    # Base URL the API uses to reach itself for the stress endpoints.
-    self_base_url: str = os.environ.get("SELF_BASE_URL", "http://localhost:8000")
 
 
 settings = Settings()

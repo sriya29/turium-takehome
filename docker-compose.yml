@@ -1,7 +1,9 @@
 # One command: docker compose up --build   ->   http://localhost:8000
+#   Temporal UI http://localhost:8233   Jaeger http://localhost:16686   Prometheus http://localhost:9090
 #
 # Connection budget (Postgres max_connections=25):
 #   api 8 + worker 4 + dispatcher 4 + migrate 1 (exits) = 17 (+3 reserved for superuser)
+#   Temporal keeps its own state (SQLite), so it uses none of them.
 
 x-app: &app
   build: .
@@ -10,12 +12,17 @@ x-app: &app
   environment: &app-env
     DATABASE_URL: postgresql://pulsepay:pulsepay@postgres:5432/pulsepay
     REDIS_URL: redis://redis:6379/0
+    NATS_URL: nats://nats:4222
+    TEMPORAL_ADDRESS: temporal:7233
+    OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
   mem_limit: 256m
   cpus: 0.5
-  depends_on:
+  depends_on: &app-deps
     migrate:
       condition: service_completed_successfully
     redis:
+      condition: service_healthy
+    nats:
       condition: service_healthy
 
 services:
@@ -68,6 +75,67 @@ services:
       timeout: 3s
       retries: 30
 
+  # ---- event bus: work queue for batch jobs + fan-out of live events
+  nats:
+    image: nats:2.10-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    mem_limit: 128m
+    volumes:
+      - natsdata:/data
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8222/healthz?js-enabled-only=true"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # ---- durable workflow orchestration (dev server: single binary, SQLite, UI on 8233)
+  temporal:
+    image: temporalio/temporal:1.4.1
+    user: root  # the named volume is root-owned; the image's default user can't create the SQLite file
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--db-filename", "/data/temporal.db",
+              "--ui-port", "8233", "--log-level", "warn"]
+    mem_limit: 384m
+    volumes:
+      - temporaldata:/data
+    ports:
+      - "7233:7233"
+      - "8233:8233"
+
+  # ---- tracing (OTLP in, UI on 16686) and metrics (scrapes api/worker/dispatcher)
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    command: ["--memory.max-traces=2000"]
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    mem_limit: 256m
+    ports:
+      - "16686:16686"
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=6h"]
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    mem_limit: 256m
+    ports:
+      - "9090:9090"
+
+  # ---- load test (not started by `up`):  docker compose --profile load run --rm k6
+  k6:
+    image: grafana/k6:0.55.0
+    profiles: ["load"]
+    command: ["run", "/scripts/load.js"]
+    environment:
+      BASE_URL: http://api:8000
+    volumes:
+      - ./scripts/load:/scripts:ro
+    depends_on:
+      api:
+        condition: service_healthy
+
   migrate:
     build: .
     image: pulsepay:latest
@@ -85,7 +153,6 @@ services:
     environment:
       <<: *app-env
       DB_POOL_MAX: "8"
-      SELF_BASE_URL: http://localhost:8000
     ports:
       - "8000:8000"
     healthcheck:
@@ -96,19 +163,23 @@ services:
 
   worker:
     <<: *app
-    command: ["python", "-m", "pulsepay.worker"]
-    hostname: worker-1
+    command: ["python", "-m", "pulsepay.workers.worker"]
     environment:
       <<: *app-env
       DB_POOL_MAX: "4"
-      INGEST_CHUNK_DELAY_SECONDS: ${INGEST_CHUNK_DELAY_SECONDS:-0}
+    depends_on:
+      <<: *app-deps
+      temporal:
+        condition: service_started
 
   dispatcher:
     <<: *app
-    command: ["python", "-m", "pulsepay.dispatcher"]
+    command: ["python", "-m", "pulsepay.workers.dispatcher"]
     environment:
       <<: *app-env
       DB_POOL_MAX: "4"
 
 volumes:
   pgdata:
+  natsdata:
+  temporaldata:
