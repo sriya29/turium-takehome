@@ -6,8 +6,9 @@ Working log for the take-home. Newest first within each section.
 
 | Area | State |
 |---|---|
-| Batch rows: file checkpoint + failed rows | in progress; verifying on `pulsepay-v9` |
-| All ids are UUIDs | **done**, verified; not yet committed |
+| Batch rows: file checkpoint + failed rows | **done**, verified |
+| All ids are UUIDs | **done**, verified |
+| Public repo github.com/sriya29/turium-takehome; ARCHITECTURE.md trimmed to one page (589 words) | **done** |
 | Bonus points (Temporal, NATS JetStream, verification suite, observability) | done, pushed (`8027383`) |
 | OOP restructure (routers / service classes / response models) | done, pushed (`8027383`) |
 | Data model redesign | done, pushed (`8027383`) |
@@ -48,8 +49,8 @@ Failed rows: 15,740 = `rows_failed` (4,976 INVALID, 837 DUPLICATE, 9,927 STALE).
 - [x] Dashboard shows names, never ids: payouts by reference and recipient name, batches by file name and time, dead webhooks by payout reference, stress results as plain-language summaries with ✓/✗ checks. API adds `recipient_name` (payouts), `external_ref` (dead events), account names (opposing-transfers stress)
 - [x] Dashboard trimmed to exactly PDF section 3 (batch upload + progress + error CSV, paginated payouts + live Total System Balance, per-tenant mock modes + latencies + failed events with Replay, the three stress buttons) plus one "Download sample CSV" link. Removed: analytics card, tool links, fees/treasury tiles, payout filters/search, extra webhook counters, Replay all, the re-upload sample
 - [x] Manual test in Chrome of every PDF section 3 item: sample download, upload + live progress + error CSV (results match the README table), stale re-upload (19/19 rejected), payouts table, live balance, 50 opposing transfers (funds consistent), 100 analytics refreshes (1 DB query), webhook burst (acme 200/200 in ~1s while globex at 10s/event), 500 mode → failed events after 6 attempts → Replay. Fixed: the payouts table never refreshed (first page now polls every 3s); the upload message stayed after switching tenant
-- [ ] `verify.py --chaos` on `pulsepay-v9` (stopped while the user tests manually)
-- [ ] Commit and push (waiting for approval)
+- [x] `verify.py --chaos` on `pulsepay-v9`: all checks pass (worker `kill -9`ed at row 35,000 resumes from the checkpoint; NATS/Temporal outages survived)
+- [x] Commit and push (`8b7b8a1`, public repo)
 
 ## All ids are UUIDs
 
@@ -77,7 +78,7 @@ Goal: every primary key is a UUID. Values the client chooses, `external_ref` and
 - [x] CSV generator, `verify.py`, k6 and dashboard resolve names to ids
 - [x] Unit tests: 48 pass (seed ids match SQL, UUID parsing, recipient must be a UUID)
 - [x] `verify.py --chaos`: all checks pass (`pulsepay-v5`); k6 passes (0 errors, 0 replay mismatches, 8 analytics DB queries)
-- [ ] Commit and push (waiting for approval)
+- [x] Commit and push (`8b7b8a1`, public repo)
 
 ### Issues found while verifying
 - `GET /accounts?name=` returned 500: the `Account` dataclass lacked the new `name` column, so the response model failed validation. Added it.
