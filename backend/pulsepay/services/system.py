@@ -3,6 +3,7 @@
 import asyncpg
 import redis.asyncio as aioredis
 
+from pulsepay.domain import parse_uuid
 from pulsepay.errors import NotFound
 from pulsepay.models import Account, MockMode
 
@@ -20,6 +21,22 @@ class SystemService:
         if not await self._pool.fetchval("SELECT true FROM tenants WHERE id = $1", tenant_id):
             raise NotFound(f"unknown tenant {tenant_id}")
 
+    async def tenant_id(self, ref: str) -> str:
+        """A tenant's id from its id or its name (handle)."""
+        tid = await self._pool.fetchval(
+            "SELECT id FROM tenants WHERE id = $1::uuid OR name = $2", parse_uuid(ref), ref)
+        if tid is None:
+            raise NotFound(f"unknown tenant {ref}")
+        return tid
+
+    async def account_id(self, ref: str) -> str:
+        """An account's id from its id or its name (handle)."""
+        aid = await self._pool.fetchval(
+            "SELECT id FROM accounts WHERE id = $1::uuid OR name = $2", parse_uuid(ref), ref)
+        if aid is None:
+            raise NotFound(f"unknown account {ref}")
+        return aid
+
     async def tenants(self) -> list[dict]:
         rows = await self._pool.fetch(
             "SELECT t.id, t.name, t.webhook_url, a.id AS treasury_account_id, a.balance_cents AS treasury_balance_cents "
@@ -33,6 +50,9 @@ class SystemService:
         if row is None:
             raise NotFound("account not found")
         return Account.from_row(row)
+
+    async def accounts_named(self, name: str) -> list[Account]:
+        return [Account.from_row(r) for r in await self._pool.fetch("SELECT * FROM accounts WHERE name = $1", name)]
 
     async def balance(self) -> dict:
         """Cheap enough to poll: one aggregate over ~2k account rows. Money is

@@ -9,14 +9,14 @@ router = APIRouter(prefix="/stress", tags=["stress"])
 @router.post("/transfers", response_model=StressReport)
 async def opposing_transfers(stress: Stress, n: int = Query(50, ge=2, le=500),
                              a: str = "wallet_alice", b: str = "wallet_bob"):
-    """n concurrent opposing transfers between two wallets."""
+    """n concurrent opposing transfers between two wallets (account names or ids)."""
     return await stress.opposing_transfers(n, a, b)
 
 
 @router.post("/analytics", response_model=StressReport)
 async def analytics_refreshes(stress: Stress, n: int = Query(100, ge=1, le=1000), tenant: str = "acme",
                               cold: bool = True):
-    """n simultaneous analytics refreshes (cold = drop the cache first)."""
+    """n simultaneous analytics refreshes (cold = drop the cache first). tenant: name or id."""
     return await stress.analytics_refreshes(n, tenant, cold)
 
 

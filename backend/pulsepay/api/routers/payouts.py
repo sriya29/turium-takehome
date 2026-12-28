@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Query
 
-from pulsepay.api.deps import Payouts
+from pulsepay.api.deps import TenantPath, Payouts
 from pulsepay.api.schemas import PayoutOut, PayoutPage
 from pulsepay.models import PayoutStatus
 
@@ -8,7 +8,7 @@ router = APIRouter(tags=["payouts"])
 
 
 @router.get("/tenants/{tenant_id}/payouts", response_model=PayoutPage)
-async def list_payouts(tenant_id: str, payouts: Payouts, limit: int = Query(50, ge=1, le=500),
+async def list_payouts(tenant_id: TenantPath, payouts: Payouts, limit: int = Query(50, ge=1, le=500),
                        cursor: str | None = None, status: PayoutStatus | None = None,
                        external_ref: str | None = Query(None, max_length=128)):
     """Newest first, keyset-paginated: no skipped or repeated rows even while

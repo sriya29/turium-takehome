@@ -3,7 +3,7 @@ from fastapi.responses import JSONResponse
 
 from opentelemetry.trace import SpanKind
 
-from pulsepay.api.deps import Receiver, TenantId
+from pulsepay.api.deps import TenantPath, Receiver, TenantId
 from pulsepay.api.schemas import ModeIn, ModeOut
 from pulsepay.telemetry import context_from_traceparent, tracer
 
@@ -20,7 +20,7 @@ async def set_mode(tenant_id: TenantId, body: ModeIn, receiver: Receiver):
 
 
 @router.post("/mock-webhook/{tenant_id}")
-async def receive(tenant_id: str, request: Request, receiver: Receiver):
+async def receive(tenant_id: TenantPath, request: Request, receiver: Receiver):
     """Built-in stand-in for a tenant's webhook endpoint."""
     signature, body = request.headers.get("X-PulsePay-Signature", ""), await request.body()
     parent = context_from_traceparent(request.headers.get("traceparent"))

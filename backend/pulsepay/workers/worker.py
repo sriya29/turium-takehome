@@ -39,6 +39,7 @@ from pulsepay.infra import create_pool, log, setup_logging
 from pulsepay.services.ledger import Ledger
 from pulsepay.services.outbox import WebhookOutbox
 from pulsepay.telemetry import extract, setup_tracing, tracer
+from pulsepay.uploads import UploadStore
 from pulsepay.workers.ingest import BatchIngestor
 from pulsepay.workers.settlement import Settler
 from pulsepay.workflows.activities import BatchActivities
@@ -116,7 +117,7 @@ async def main() -> None:
     client = await connect_temporal()
 
     outbox = WebhookOutbox()
-    activities = BatchActivities(pool, BatchIngestor(pool, outbox), Settler(pool, Ledger(), outbox), bus)
+    activities = BatchActivities(pool, BatchIngestor(pool, outbox, UploadStore(settings.upload_dir)), Settler(pool, Ledger(), outbox), bus)
     worker = Worker(
         client, task_queue=settings.temporal_task_queue, workflows=[BatchPipeline],
         activities=[activities.ingest_batch, activities.settle_batch, activities.complete_batch],

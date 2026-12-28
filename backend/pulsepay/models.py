@@ -11,7 +11,6 @@ from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Mapping
-from uuid import UUID
 
 
 class AccountType(StrEnum):
@@ -37,6 +36,13 @@ class PayoutStatus(StrEnum):
     CREATED = "CREATED"
     SETTLED = "SETTLED"
     FAILED = "FAILED"
+
+
+class RowFailure(StrEnum):
+    INVALID = "INVALID"        # failed validation
+    DUPLICATE = "DUPLICATE"    # a newer row for the same external_ref is in the file
+    STALE = "STALE"            # the existing payout has a newer updated_at
+    FINALIZED = "FINALIZED"    # the payout is already SETTLED/FAILED
 
 
 class WebhookStatus(StrEnum):
@@ -73,6 +79,7 @@ class Tenant(_Row):
 @dataclass(frozen=True)
 class Account(_Row):
     id: str
+    name: str                # unique handle, e.g. wallet_alice
     tenant_id: str | None
     type: AccountType
     balance_cents: int
@@ -81,12 +88,12 @@ class Account(_Row):
 
 @dataclass(frozen=True)
 class Transfer(_Row):
-    id: int
+    id: str
     type: TransferType
     from_account_id: str
     to_account_id: str
     amount_cents: int
-    payout_id: int | None
+    payout_id: str | None
     created_at: datetime
 
 
@@ -101,7 +108,7 @@ class IdempotencyKey(_Row):
 
 @dataclass(frozen=True)
 class Batch(_Row):
-    id: UUID
+    id: str
     tenant_id: str
     filename: str | None
     status: BatchStatus
@@ -122,24 +129,25 @@ class Batch(_Row):
 
     def progress_view(self) -> dict:
         """JSON-ready: the API's batch response, and the live progress event."""
-        out = {k: (v.isoformat() if isinstance(v, datetime) else str(v) if isinstance(v, UUID) else v)
-               for k, v in self.__dict__.items()}
+        out = {k: v.isoformat() if isinstance(v, datetime) else v for k, v in self.__dict__.items()}
         return {**out, "rows_per_second": self.rows_per_second(), "progress": self.progress()}
 
 
 @dataclass(frozen=True)
-class BatchRow(_Row):
-    batch_id: UUID
+class FailedBatchRow(_Row):
+    batch_id: str
     line_no: int
+    reason: RowFailure
+    error: str
+    external_ref: str | None
     raw: str
-    error: str | None
 
 
 @dataclass(frozen=True)
 class Payout(_Row):
-    id: int
+    id: str
     tenant_id: str
-    batch_id: UUID
+    batch_id: str
     external_ref: str
     recipient_account_id: str
     amount_cents: int
@@ -150,13 +158,14 @@ class Payout(_Row):
     version: int
     created_at: datetime
     updated_at: datetime
+    recipient_name: str | None = None  # joined from accounts when listing
 
 
 @dataclass(frozen=True)
 class WebhookEvent(_Row):
-    id: int
+    id: str
     tenant_id: str
-    payout_id: int | None
+    payout_id: str | None
     payout_version: int | None
     payload: dict
     status: WebhookStatus

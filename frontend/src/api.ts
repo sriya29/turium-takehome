@@ -22,6 +22,6 @@ export const put = <T = any>(path: string, body: unknown) =>
 export const money = (cents: number | null | undefined) =>
   cents == null
     ? "—"
-    : (cents / 100).toLocaleString(undefined, { style: "currency", currency: "USD" });
+    : (cents / 100).toLocaleString("en-US", { style: "currency", currency: "USD" });
 
 export const num = (n: number | null | undefined) => (n == null ? "—" : n.toLocaleString());

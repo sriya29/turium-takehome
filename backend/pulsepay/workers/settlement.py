@@ -19,7 +19,7 @@ import time
 import asyncpg
 
 from pulsepay.config import settings
-from pulsepay.domain import PLATFORM_FEE_ESCROW, platform_fee
+from pulsepay.domain import platform_fee
 from pulsepay.metrics import CHUNK_SECONDS, PAYOUT_VOLUME, PAYOUTS_FINALIZED
 from pulsepay.models import AccountType, PayoutStatus, TransferType
 from pulsepay.services.ledger import Ledger, Movement
@@ -64,11 +64,10 @@ class Settler:
             if not payouts:
                 return 0
 
-            treasury_id = await conn.fetchval(
-                "SELECT id FROM accounts WHERE tenant_id = $1 AND type = 'TREASURY'", tenant_id)
+            treasury_id, escrow_id = await self._funding_accounts(conn, tenant_id)
             accounts = await self._ledger.lock_accounts(
-                conn, [p["recipient_account_id"] for p in payouts] + [treasury_id, PLATFORM_FEE_ESCROW])
-            movements, results = self._decide(payouts, accounts, treasury_id)
+                conn, [p["recipient_account_id"] for p in payouts] + [treasury_id, escrow_id])
+            movements, results = self._decide(payouts, accounts, treasury_id, escrow_id)
 
             await self._ledger.apply(conn, movements)
             updated = await conn.fetch(
@@ -76,7 +75,7 @@ class Settler:
                 UPDATE payouts p
                    SET status = u.status::payout_status, fee_cents = u.fee, failure_reason = u.reason,
                        version = p.version + 1, updated_at = now()
-                  FROM unnest($1::bigint[], $2::text[], $3::bigint[], $4::text[]) AS u(id, status, fee, reason)
+                  FROM unnest($1::uuid[], $2::text[], $3::bigint[], $4::text[]) AS u(id, status, fee, reason)
                  WHERE p.id = u.id AND p.status = 'CREATED'
                 RETURNING p.id, p.external_ref, p.recipient_account_id, p.amount_cents, p.fee_cents,
                           p.status, p.failure_reason, p.version
@@ -95,12 +94,19 @@ class Settler:
                                                 if r[1] == PayoutStatus.SETTLED))
         return len(payouts)
 
+    @staticmethod
+    async def _funding_accounts(conn: asyncpg.Connection, tenant_id: str) -> tuple[str, str]:
+        row = await conn.fetchrow(
+            "SELECT (SELECT id FROM accounts WHERE tenant_id = $1 AND type = 'TREASURY') AS treasury, "
+            "       (SELECT id FROM accounts WHERE type = 'ESCROW') AS escrow", tenant_id)
+        return row["treasury"], row["escrow"]
+
     async def has_unsettled(self, batch_id) -> bool:
         return await self._pool.fetchval(
             "SELECT EXISTS (SELECT 1 FROM payouts WHERE batch_id = $1 AND status = 'CREATED')", batch_id)
 
     @staticmethod
-    def _decide(payouts: list, accounts: dict, treasury_id: str) -> tuple[list[Movement], list[tuple]]:
+    def _decide(payouts: list, accounts: dict, treasury_id: str, escrow_id: str) -> tuple[list[Movement], list[tuple]]:
         """Pure decision for one chunk: which payouts settle (and the money
         movements that pays them), which fail and why."""
         available = accounts[treasury_id]["balance_cents"]
@@ -123,7 +129,7 @@ class Settler:
             available -= amount
             movements.append(Movement(TransferType.PAYOUT, treasury_id, rcp, amount - fee, p["id"]))
             if fee:
-                movements.append(Movement(TransferType.FEE, treasury_id, PLATFORM_FEE_ESCROW, fee, p["id"]))
+                movements.append(Movement(TransferType.FEE, treasury_id, escrow_id, fee, p["id"]))
             results.append((p["id"], PayoutStatus.SETTLED.value, fee, None))
         return movements, results
 

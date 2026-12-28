@@ -7,15 +7,30 @@ import hmac
 import json
 import random
 import re
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-PLATFORM_FEE_ESCROW = "platform_fee_escrow"
+PLATFORM_FEE_ESCROW = "platform_fee_escrow"  # account name
 FEE_BASIS_POINTS = 100  # 1%
 
 MAX_AMOUNT_CENTS = 10_000_000_000  # $100M per payout: sanity bound
 _REF_RE = re.compile(r"^[A-Za-z0-9_\-:.]{1,128}$")
-_ACCOUNT_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
+
+# Seed rows (tenants, accounts) have UUIDv5(SEED_NAMESPACE, name): see 002_seed.sql.
+SEED_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_DNS, "pulsepay")
+
+
+def seed_id(name: str) -> str:
+    return str(uuid.uuid5(SEED_NAMESPACE, name))
+
+
+def parse_uuid(value: str | None) -> str | None:
+    """Canonical lowercase form of a UUID string, or None if it isn't one."""
+    try:
+        return str(uuid.UUID((value or "").strip()))
+    except ValueError:
+        return None
 
 
 # --------------------------------------------------------------------- fees
@@ -96,16 +111,15 @@ def validate_row(line_no: int, col_count: int, external_ref: str | None, recipie
     amount = (amount or "").strip()
     if not _REF_RE.match(external_ref):
         raise RowError("external_ref missing or invalid")
-    if not _ACCOUNT_RE.match(recipient):
-        raise RowError("recipient_account_id missing or invalid")
-    if recipient == PLATFORM_FEE_ESCROW:
-        raise RowError("recipient cannot be the platform escrow account")
+    recipient_id = parse_uuid(recipient)
+    if recipient_id is None:
+        raise RowError("recipient_account_id is not a UUID")
     if not re.fullmatch(r"\d{1,12}", amount):
         raise RowError(f"amount_cents is not a positive integer: {amount[:20]!r}")
     amount_cents = int(amount)
     if amount_cents <= 0 or amount_cents > MAX_AMOUNT_CENTS:
         raise RowError(f"amount_cents out of range: {amount_cents}")
-    return PayoutRow(line_no, external_ref, recipient, amount_cents, parse_timestamp(updated_at or ""))
+    return PayoutRow(line_no, external_ref, recipient_id, amount_cents, parse_timestamp(updated_at or ""))
 
 
 def validate_line(line_no: int, raw: str) -> PayoutRow:

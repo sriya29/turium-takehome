@@ -16,7 +16,8 @@ ANALYTICS_DB_QUERIES = Counter("pulsepay_analytics_db_queries_total", "Analytics
 SSE_CLIENTS = Gauge("pulsepay_sse_clients", "Browsers connected to the live event stream")
 
 # ------------------------------------------------------------- worker
-BATCH_ROWS = Counter("pulsepay_batch_rows_total", "CSV rows processed", ["tenant", "outcome"])
+BATCH_ROWS = Counter("pulsepay_batch_rows_total", "CSV rows processed",
+                     ["tenant", "outcome"])  # applied | invalid | duplicate | stale | finalized
 PAYOUTS_FINALIZED = Counter("pulsepay_payouts_finalized_total", "Payouts settled or failed", ["tenant", "status"])
 PAYOUT_VOLUME = Counter("pulsepay_payout_volume_cents_total", "Money paid out by settled payouts", ["tenant"])
 CHUNK_SECONDS = Histogram("pulsepay_worker_chunk_seconds", "Duration of one ingest/settle chunk transaction",

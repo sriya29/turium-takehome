@@ -30,6 +30,9 @@ class Settings:
     db_pool_min: int = _int("DB_POOL_MIN", 1)
     db_pool_max: int = _int("DB_POOL_MAX", 4)
 
+    # Uploaded CSV files; a volume shared by the api and the worker.
+    upload_dir: str = os.environ.get("UPLOAD_DIR", "/data/uploads")
+
     # Worker
     ingest_chunk_rows: int = _int("INGEST_CHUNK_ROWS", 5000)
     settle_chunk_rows: int = _int("SETTLE_CHUNK_ROWS", 1000)

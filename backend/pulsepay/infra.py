@@ -6,6 +6,7 @@ import logging
 import random
 import sys
 import time
+import uuid
 from typing import Awaitable, Callable, TypeVar
 
 import asyncpg
@@ -56,7 +57,19 @@ def log(logger: logging.Logger, msg: str, level: int = logging.INFO, **fields) -
 
 async def _init_conn(conn: asyncpg.Connection) -> None:
     for typ in ("json", "jsonb"):
-        await conn.set_type_codec(typ, encoder=json.dumps, decoder=json.loads, schema="pg_catalog")
+        await conn.set_type_codec(typ, encoder=lambda v: json.dumps(v, default=str), decoder=json.loads,
+                                  schema="pg_catalog")
+    # Every id is a UUID; handle them as canonical strings in Python (dict keys, JSON, comparisons).
+    # Binary format, so it also works for COPY (which has no text-codec path).
+    await conn.set_type_codec("uuid", encoder=_uuid_bytes, decoder=_uuid_str, schema="pg_catalog", format="binary")
+
+
+def _uuid_bytes(value) -> bytes:
+    return (value if isinstance(value, uuid.UUID) else uuid.UUID(value)).bytes
+
+
+def _uuid_str(data: bytes) -> str:
+    return str(uuid.UUID(bytes=bytes(data)))
 
 
 async def create_pool(min_size: int | None = None, max_size: int | None = None) -> asyncpg.Pool:

@@ -57,12 +57,13 @@ class WebhookService:
 
     async def dead_events(self, tenant_id: str, limit: int) -> list[dict]:
         rows = await self._pool.fetch(
-            "SELECT id, payout_id, payout_version, payload->>'type' AS event_type, attempts, last_error, "
+            "SELECT id, payout_id, payout_version, payload->>'type' AS event_type, "
+            "payload->'data'->>'external_ref' AS external_ref, attempts, last_error, "
             "last_latency_ms, created_at FROM webhook_events WHERE tenant_id = $1 AND status = 'DEAD' "
             "ORDER BY id DESC LIMIT $2", tenant_id, limit)
         return [dict(r) for r in rows]
 
-    async def replay(self, event_id: int) -> None:
+    async def replay(self, event_id: str) -> None:
         row = await self._pool.fetchrow(
             "UPDATE webhook_events SET status = 'PENDING', attempts = 0, next_attempt_at = now(), last_error = NULL "
             "WHERE id = $1 AND status IN ('DEAD', 'SUPERSEDED') RETURNING tenant_id", event_id)

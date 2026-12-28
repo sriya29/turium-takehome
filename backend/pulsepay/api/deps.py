@@ -4,6 +4,7 @@ Usage in a router:  async def handler(svc: Transfers): ...
 """
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import Depends, Request
 
@@ -43,12 +44,19 @@ Receiver = Annotated[MockReceiver, _service("mock_receiver")]
 Stress = Annotated[StressService, _service("stress")]
 
 
-async def require_tenant(tenant_id: str, system: System) -> str:
-    """Path dependency: 404 for an unknown tenant, otherwise the tenant id."""
-    await system.require_tenant(tenant_id)
-    return tenant_id
+def tenant_path(tenant_id: UUID) -> str:
+    """Path dependency: 422 unless tenant_id is a UUID; canonical string form. No query (hot paths)."""
+    return str(tenant_id)
 
 
+async def require_tenant(tenant_id: UUID, system: System) -> str:
+    """Path dependency: like tenant_path, and 404 for an unknown tenant."""
+    tid = str(tenant_id)
+    await system.require_tenant(tid)
+    return tid
+
+
+TenantPath = Annotated[str, Depends(tenant_path)]
 TenantId = Annotated[str, Depends(require_tenant)]
 
 

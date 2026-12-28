@@ -6,7 +6,7 @@ export default defineConfig({
   plugins: [react()],
   server: {
     proxy: Object.fromEntries(
-      ["/tenants", "/transfers", "/payout-batches", "/system", "/accounts", "/webhook-events", "/mock-webhook", "/stress", "/health"]
+      ["/tenants", "/transfers", "/payout-batches", "/system", "/accounts", "/webhook-events", "/mock-webhook", "/stress", "/health", "/samples"]
         .map((p) => [p, api]),
     ),
   },

@@ -133,12 +133,16 @@ class AnalyticsService:
             )
             top = await conn.fetch(
                 """
-                SELECT recipient_account_id, SUM(amount_cents)::bigint AS volume, COUNT(*) AS payouts
-                  FROM payouts
-                 WHERE tenant_id = $1 AND status = 'SETTLED' AND status <> 'CREATED' AND updated_at >= now() - interval '24 hours'
-                 GROUP BY recipient_account_id
-                 ORDER BY volume DESC
-                 LIMIT 10
+                SELECT t.recipient_account_id, a.name AS recipient_name, t.volume, t.payouts
+                  FROM (SELECT recipient_account_id, SUM(amount_cents)::bigint AS volume, COUNT(*) AS payouts
+                          FROM payouts
+                         WHERE tenant_id = $1 AND status = 'SETTLED' AND status <> 'CREATED'
+                           AND updated_at >= now() - interval '24 hours'
+                         GROUP BY recipient_account_id
+                         ORDER BY volume DESC
+                         LIMIT 10) t
+                  LEFT JOIN accounts a ON a.id = t.recipient_account_id
+                 ORDER BY t.volume DESC
                 """,
                 tenant_id,
             )
@@ -151,7 +155,8 @@ class AnalyticsService:
             "failed_count": int(totals["failed"]),
             "failure_rate": round(totals["failed"] / finalized, 4) if finalized else 0.0,
             "top_recipients": [
-                {"recipient_account_id": r["recipient_account_id"], "volume_cents": int(r["volume"]),
+                {"recipient_account_id": r["recipient_account_id"], "recipient_name": r["recipient_name"],
+                 "volume_cents": int(r["volume"]),
                  "payouts": int(r["payouts"])}
                 for r in top
             ],

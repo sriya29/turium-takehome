@@ -51,7 +51,7 @@ class WebhookOutbox:
             """
             INSERT INTO webhook_events (tenant_id, payout_id, payout_version, payload, trace_context)
             SELECT t, p, v, pl::jsonb, tc
-              FROM unnest($1::text[], $2::bigint[], $3::int[], $4::text[], $5::text[]) AS u(t, p, v, pl, tc)
+              FROM unnest($1::uuid[], $2::uuid[], $3::int[], $4::text[], $5::text[]) AS u(t, p, v, pl, tc)
             """,
             tenants, payout_ids, versions, payloads, traces,
         )

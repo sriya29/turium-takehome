@@ -2,7 +2,35 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { api, money, num, post, put } from "./api";
 import { useLiveEvents } from "./live";
 
-type Tenant = { id: string; name: string; treasury_balance_cents: number; mock_mode: string };
+// Minimal operations dashboard covering exactly section 3 of the assignment:
+//   Batch upload  – upload a CSV, live progress (rows processed, errors, throughput), error CSV
+//   Payouts       – paginated payouts table + live Total System Balance
+//   Webhooks      – per-tenant mock mode (200 / 500 / 10s delay), latencies, failed events + Replay
+//   Stress        – 50 opposing transfers, 100 analytics refreshes, slow/healthy webhook burst
+// Raw ids are never shown: tenants and accounts by name, payouts by their external_ref.
+
+type Tenant = { id: string; name: string };
+
+const STATUS_LABEL: Record<string, string> = {
+  QUEUED: "Queued", PROCESSING: "Processing", SETTLING: "Settling", COMPLETED: "Completed",
+  CREATED: "Created", SETTLED: "Settled", FAILED: "Failed",
+};
+const REASON_LABEL: Record<string, string> = {
+  recipient_not_found: "Recipient not found",
+  insufficient_funds: "Insufficient funds",
+};
+const EVENT_LABEL: Record<string, string> = {
+  "payout.created": "Payout created", "payout.settled": "Payout settled", "payout.failed": "Payout failed",
+  "test.burst": "Test event (burst)",
+};
+const title = (s: string) => s.charAt(0).toUpperCase() + s.slice(1).replace(/_/g, " ");
+
+function when(iso?: string | null) {
+  if (!iso) return "—";
+  return new Date(iso).toLocaleString(undefined, {
+    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit",
+  });
+}
 
 function usePoll<T>(fn: () => Promise<T>, ms: number, deps: unknown[] = []) {
   const [data, setData] = useState<T | null>(null);
@@ -24,125 +52,141 @@ function usePoll<T>(fn: () => Promise<T>, ms: number, deps: unknown[] = []) {
   return { data, error, refresh: tick };
 }
 
-export default function App() {
-  const tenants = usePoll<Tenant[]>(() => api("/tenants"), 5000);
-  const [tenant, setTenant] = useState("acme");
-
+function Card({ title, extra, children }: { title: ReactNode; extra?: ReactNode; children: ReactNode }) {
   return (
-    <div className="app">
-      <header>
-        <h1>PulsePay <span className="muted">ops dashboard</span></h1>
-        <SystemBalance />
-        <label>
-          Tenant&nbsp;
-          <select value={tenant} onChange={(e) => setTenant(e.target.value)}>
-            {(tenants.data ?? [{ id: "acme" } as Tenant]).map((t) => (
-              <option key={t.id} value={t.id}>{t.id}</option>
-            ))}
-          </select>
-        </label>
-        <span className="muted">
-          Treasury: {money(tenants.data?.find((t) => t.id === tenant)?.treasury_balance_cents)}
-        </span>
-        <nav className="links muted small">
-          <a href={`${location.protocol}//${location.hostname}:8233`} target="_blank">Temporal</a>
-          <a href={`${location.protocol}//${location.hostname}:16686`} target="_blank">Jaeger</a>
-          <a href={`${location.protocol}//${location.hostname}:9090`} target="_blank">Prometheus</a>
-          <a href="/docs" target="_blank">API docs</a>
-        </nav>
-      </header>
-      <main>
-        <section className="col">
-          <BatchUpload tenant={tenant} />
-          <Analytics tenant={tenant} />
-        </section>
-        <section className="col">
-          <Webhooks tenants={tenants.data ?? []} />
-          <StressControls />
-        </section>
-        <section className="wide">
-          <Payouts tenant={tenant} />
-        </section>
-      </main>
+    <div className="card">
+      <div className="card-head">
+        <h2>{title}</h2>
+        {extra}
+      </div>
+      {children}
     </div>
   );
 }
 
-// --------------------------------------------------------------- balance
+function Badge({ status }: { status: string }) {
+  return <span className={`badge ${status}`}>{STATUS_LABEL[status] ?? title(status)}</span>;
+}
+
+function Check({ ok, children }: { ok: boolean; children: ReactNode }) {
+  return <li className={ok ? "pass" : "fail"}>{ok ? "✓" : "✗"} {children}</li>;
+}
+
+// -------------------------------------------------------------------- app
+
+export default function App() {
+  const tenants = usePoll<Tenant[]>(() => api("/tenants"), 10000);
+  const [tenantId, setTenantId] = useState("");
+  useEffect(() => {
+    if (!tenantId && tenants.data?.length) setTenantId(tenants.data[0].id);
+  }, [tenantId, tenants.data]);
+  const tenant = tenants.data?.find((t) => t.id === tenantId);
+
+  return (
+    <div className="app">
+      <header>
+        <h1>PulsePay</h1>
+        <SystemBalance />
+        <label className="tenant">
+          Tenant
+          <select value={tenantId} onChange={(e) => setTenantId(e.target.value)}>
+            {(tenants.data ?? []).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+          </select>
+        </label>
+      </header>
+
+      {tenant && (
+        <main>
+          <section className="col">
+            <BatchUpload key={tenant.id} tenant={tenant} />
+            <StressControls tenants={tenants.data ?? []} selected={tenant} />
+          </section>
+          <section className="col">
+            <Webhooks tenants={tenants.data ?? []} />
+          </section>
+          <section className="wide">
+            <Payouts tenant={tenant} />
+          </section>
+        </main>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- balance
 
 function SystemBalance() {
   const { data } = usePoll<any>(() => api("/system/balance"), 1500);
-  if (!data) return <div className="pill">Total System Balance …</div>;
   return (
-    <div className={`pill ${data.consistent ? "ok" : "bad"}`} title={`Minted: ${money(data.total_minted_cents)} · Fee escrow: ${money(data.platform_fee_escrow_cents)}`}>
-      Total System Balance <b>{money(data.total_balance_cents)}</b>
-      {data.consistent ? " ✓ conserved" : " ✗ INVARIANT BROKEN"}
-      <span className="muted"> · fees {money(data.platform_fee_escrow_cents)}</span>
+    <div className={`balance ${data ? (data.consistent ? "ok" : "bad") : ""}`}>
+      <span className="label">Total System Balance</span>
+      <b>{data ? money(data.total_balance_cents) : "…"}</b>
+      {data && <span className="hint">{data.consistent ? "✓ consistent" : "✗ inconsistent"}</span>}
     </div>
   );
 }
 
 // ---------------------------------------------------------------- batches
 
-function BatchUpload({ tenant }: { tenant: string }) {
+function BatchUpload({ tenant }: { tenant: Tenant }) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState<string | null>(null);
-  // Live progress snapshots from the worker (via NATS); polling is the fallback.
+  const [msg, setMsg] = useState<{ text: string; error?: boolean } | null>(null);
+  // Live progress pushed by the worker; polling is the fallback.
   const [liveBatches, setLiveBatches] = useState<Record<string, any>>({});
-  const live = useLiveEvents(tenant, "batch", (b) => setLiveBatches((m) => ({ ...m, [b.id]: b })));
-  const batches = usePoll<any[]>(() => api(`/tenants/${tenant}/payout-batches?limit=5`), live ? 5000 : 1000, [tenant, live]);
+  const live = useLiveEvents(tenant.id, "batch", (b) => setLiveBatches((m) => ({ ...m, [b.id]: b })));
+  const batches = usePoll<any[]>(() => api(`/tenants/${tenant.id}/payout-batches?limit=5`), live ? 5000 : 1000, [tenant.id, live]);
   const rows = (batches.data ?? []).map((b) => newest(b, liveBatches[b.id]));
 
   async function upload() {
     const f = fileRef.current?.files?.[0];
-    if (!f) return;
+    if (!f) {
+      setMsg({ text: "Choose a CSV file first.", error: true });
+      return;
+    }
     setBusy(true);
-    setMsg(`Uploading ${(f.size / 1e6).toFixed(1)} MB…`);
+    setMsg({ text: `Uploading ${f.name}…` });
     try {
       const form = new FormData();
       form.append("file", f);
-      const res = await api(`/tenants/${tenant}/payout-batches`, {
+      const res = await api(`/tenants/${tenant.id}/payout-batches`, {
         method: "POST",
         body: form,
         headers: { "Idempotency-Key": crypto.randomUUID() },
       });
-      setMsg(`Batch ${res.id.slice(0, 8)} queued (${num(res.rows_total)} rows)`);
+      setMsg({ text: `${f.name}: ${num(res.rows_total)} rows queued for ${tenant.name}.` });
       batches.refresh();
     } catch (e) {
-      setMsg(String(e));
+      setMsg({ text: String(e), error: true });
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <div className="card">
-      <h2>Batch upload <LiveBadge live={live} /></h2>
+    <Card title="Batch upload" extra={<a href="/samples/payouts_sample.csv" download="payouts_sample.csv">⬇ Download sample CSV</a>}>
       <div className="row">
         <input type="file" accept=".csv,text/csv" ref={fileRef} />
-        <button disabled={busy} onClick={upload}>Upload CSV</button>
+        <button className="primary" disabled={busy} onClick={upload}>Upload CSV</button>
       </div>
-      {msg && <p className="muted">{msg}</p>}
+      {msg && <p className={msg.error ? "err" : "note"}>{msg.text}</p>}
+
       {rows.map((b) => (
         <div key={b.id} className="batch">
           <div className="row between">
-            <code>{b.id.slice(0, 8)}</code>
-            <span className={`status ${b.status}`}>{b.status}</span>
-            <span className="muted">{b.filename}</span>
+            <span><b>{b.filename || "upload"}</b> <span className="muted small">{when(b.created_at)}</span></span>
+            <Badge status={b.status} />
           </div>
-          <div className="bar"><div style={{ width: `${b.progress * 100}%` }} /></div>
-          <div className="grid4">
-            <Stat label="processed" value={`${num(b.rows_processed)} / ${num(b.rows_total)}`} />
-            <Stat label="throughput" value={`${num(Math.round(b.rows_per_second))} rows/s`} />
-            <Stat label="errors (invalid / stale / duplicate)" value={num(b.rows_failed)} />
+          <div className="bar"><div className={b.status} style={{ width: `${b.progress * 100}%` }} /></div>
+          <div className="facts">
+            <span>Rows processed <b>{num(b.rows_processed)}</b> / {num(b.rows_total)}</span>
+            <span>Errors <b>{num(b.rows_failed)}</b></span>
+            <span>Throughput <b>{num(Math.round(b.rows_per_second))}</b> rows/s</span>
           </div>
-          {b.rows_failed > 0 && (
-            <a href={`/payout-batches/${b.id}/errors.csv`}>Download error report CSV</a>
-          )}
+          {b.rows_failed > 0 && <a href={`/payout-batches/${b.id}/errors.csv`}>⬇ Download error CSV</a>}
         </div>
       ))}
-    </div>
+    </Card>
   );
 }
 
@@ -154,132 +198,73 @@ function newest(polled: any, live?: any) {
   return rank(live) >= rank(polled) ? live : polled;
 }
 
-function LiveBadge({ live }: { live: boolean }) {
-  return (
-    <span className={`pill small ${live ? "ok" : ""}`} title={live ? "updates pushed via NATS JetStream (SSE)" : "polling"}>
-      {live ? "● live" : "polling"}
-    </span>
-  );
-}
-
-function Stat({ label, value }: { label: string; value: ReactNode }) {
-  return (
-    <div className="stat">
-      <div className="muted small">{label}</div>
-      <div>{value}</div>
-    </div>
-  );
-}
-
-// -------------------------------------------------------------- analytics
-
-function Analytics({ tenant }: { tenant: string }) {
-  const { data, error } = usePoll<any>(() => api(`/tenants/${tenant}/analytics`), 3000, [tenant]);
-  return (
-    <div className="card">
-      <h2>Analytics <span className="muted small">last 24h · cache {data?.cache} · age {data?.age_seconds}s · query {data?.query_ms}ms</span></h2>
-      {error && <p className="err">{error}</p>}
-      {data && (
-        <>
-          <div className="grid4">
-            <Stat label="total volume" value={money(data.total_volume_cents)} />
-            <Stat label="settled" value={num(data.settled_count)} />
-            <Stat label="failed" value={num(data.failed_count)} />
-            <Stat label="failure rate" value={`${(data.failure_rate * 100).toFixed(2)}%`} />
-          </div>
-          <table>
-            <thead><tr><th>#</th><th>Top recipient</th><th>Volume</th><th>Payouts</th></tr></thead>
-            <tbody>
-              {data.top_recipients.map((r: any, i: number) => (
-                <tr key={r.recipient_account_id}><td>{i + 1}</td><td>{r.recipient_account_id}</td><td>{money(r.volume_cents)}</td><td>{num(r.payouts)}</td></tr>
-              ))}
-            </tbody>
-          </table>
-        </>
-      )}
-    </div>
-  );
-}
-
 // --------------------------------------------------------------- webhooks
 
 const MODES: [string, string][] = [["ok", "200 OK"], ["error", "500 Error"], ["delay", "10s Delay"]];
 
 function Webhooks({ tenants }: { tenants: Tenant[] }) {
   return (
-    <div className="card">
-      <h2>Webhooks</h2>
-      {tenants.map((t) => <TenantWebhooks key={t.id} tenant={t.id} />)}
-    </div>
+    <Card title="Webhooks">
+      {tenants.map((t) => <TenantWebhooks key={t.id} tenant={t} />)}
+    </Card>
   );
 }
 
-const atLeast = (n: number, cap: number) => (n >= cap ? `${num(cap)}+` : num(n));
-
-function TenantWebhooks({ tenant }: { tenant: string }) {
-  const [live, setLive] = useState(false);
-  const stats = usePoll<any>(() => api(`/tenants/${tenant}/webhooks/stats`), live ? 5000 : 1500, [tenant, live]);
-  // Delivery summaries arrive every ~0.5s while busy; refresh at most once a second.
+function TenantWebhooks({ tenant }: { tenant: Tenant }) {
+  const stats = usePoll<any>(() => api(`/tenants/${tenant.id}/webhooks/stats`), 2000, [tenant.id]);
+  // Delivery summaries are pushed while busy; refresh at most once a second.
   const lastRefresh = useRef(0);
-  const isLive = useLiveEvents(tenant, "webhooks", () => {
+  useLiveEvents(tenant.id, "webhooks", () => {
     if (Date.now() - lastRefresh.current > 1000) {
       lastRefresh.current = Date.now();
       stats.refresh();
     }
   });
-  useEffect(() => setLive(isLive), [isLive]);
-  const dead = usePoll<any[]>(() => api(`/tenants/${tenant}/webhooks/dead?limit=10`), 3000, [tenant]);
+  const failed = usePoll<any[]>(() => api(`/tenants/${tenant.id}/webhooks/dead?limit=10`), 3000, [tenant.id]);
   const s = stats.data;
 
   const setMode = async (mode: string) => {
-    await put(`/mock-webhook/${tenant}/mode`, { mode });
+    await put(`/mock-webhook/${tenant.id}/mode`, { mode });
     stats.refresh();
   };
-  const replay = async (id: number) => {
+  const replay = async (id: string) => {
     await post(`/webhook-events/${id}/replay`);
-    dead.refresh();
-  };
-  const replayAll = async () => {
-    await post(`/tenants/${tenant}/webhooks/replay-dead`);
-    dead.refresh();
+    failed.refresh();
   };
 
   return (
     <div className="tenant-wh">
       <div className="row between">
-        <b>{tenant}</b>
+        <b>{tenant.name}</b>
         <div className="seg">
           {MODES.map(([m, label]) => (
-            <button key={m} className={s?.mock_mode === m ? "active" : ""} onClick={() => setMode(m)}>{label}</button>
+            <button key={m} className={s?.mock_mode === m ? `active ${m}` : ""} onClick={() => setMode(m)}>{label}</button>
           ))}
         </div>
       </div>
       {s && (
-        <div className="grid4">
-          <Stat label="queued" value={atLeast(s.queued, s.count_cap)} />
-          <Stat label="retrying" value={atLeast(s.retrying, s.count_cap)} />
-          <Stat label="dead" value={atLeast(s.dead, s.count_cap)} />
-          <Stat label="latency p50 / p95" value={`${s.latency_ms.p50 ?? "—"} / ${s.latency_ms.p95 ?? "—"} ms`} />
-          <Stat label="receiver applied" value={num(s.receiver.applied ?? 0)} />
-          <Stat label="receiver ignored stale" value={num(s.receiver.ignored_stale ?? 0)} />
+        <div className="facts">
+          <span>Delivery latency p50 <b>{s.latency_ms.p50 ?? "—"}</b> ms · p95 <b>{s.latency_ms.p95 ?? "—"}</b> ms · max <b>{s.latency_ms.max ?? "—"}</b> ms</span>
         </div>
       )}
-      {(dead.data?.length ?? 0) > 0 && (
-        <details>
-          <summary>Dead-lettered events ({num(s?.dead)}) <button onClick={replayAll}>Replay all</button></summary>
-          <table>
-            <thead><tr><th>id</th><th>type</th><th>payout</th><th>attempts</th><th>last error</th><th></th></tr></thead>
-            <tbody>
-              {dead.data!.map((e) => (
-                <tr key={e.id}>
-                  <td>{e.id}</td><td>{e.event_type}</td><td>{e.payout_id ?? "—"} v{e.payout_version ?? "-"}</td>
-                  <td>{e.attempts}</td><td>{e.last_error}</td>
-                  <td><button onClick={() => replay(e.id)}>Replay</button></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </details>
+      <h3>Failed events</h3>
+      {(failed.data?.length ?? 0) === 0 ? (
+        <p className="muted small">None</p>
+      ) : (
+        <table>
+          <thead><tr><th>Event</th><th>Payout</th><th className="num">Attempts</th><th>Last error</th><th></th></tr></thead>
+          <tbody>
+            {failed.data!.map((e) => (
+              <tr key={e.id}>
+                <td>{EVENT_LABEL[e.event_type] ?? e.event_type ?? "Event"}</td>
+                <td>{e.external_ref ?? "—"}</td>
+                <td className="num">{e.attempts}</td>
+                <td className="clip" title={e.last_error ?? ""}>{e.last_error ?? "—"}</td>
+                <td><button onClick={() => replay(e.id)}>Replay</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       )}
     </div>
   );
@@ -287,19 +272,27 @@ function TenantWebhooks({ tenant }: { tenant: string }) {
 
 // ----------------------------------------------------------------- stress
 
-function StressControls() {
-  const [result, setResult] = useState<{ title: string; body: any } | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [burstId, setBurstId] = useState<string | null>(null);
+type StressResult =
+  | { kind: "transfers"; body: any }
+  | { kind: "analytics"; body: any }
+  | { kind: "burst"; body: any }
+  | { kind: "error"; message: string };
 
-  const run = async (title: string, fn: () => Promise<any>) => {
-    setBusy(title);
+function StressControls({ tenants, selected }: { tenants: Tenant[]; selected: Tenant }) {
+  const [result, setResult] = useState<StressResult | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [burstId, setBurstId] = useState<string | null>(null);
+  const nameOf = (id: string) => tenants.find((t) => t.id === id)?.name ?? "tenant";
+
+  const run = async (fn: () => Promise<StressResult>) => {
+    setBusy(true);
+    setBurstId(null);
     try {
-      setResult({ title, body: await fn() });
+      setResult(await fn());
     } catch (e) {
-      setResult({ title, body: String(e) });
+      setResult({ kind: "error", message: String(e) });
     } finally {
-      setBusy(null);
+      setBusy(false);
     }
   };
 
@@ -307,90 +300,149 @@ function StressControls() {
     if (!burstId) return;
     const id = setInterval(async () => {
       try {
-        setResult({ title: "Webhook burst (live)", body: await api(`/stress/webhook-burst/${burstId}`) });
-      } catch { /* ignore */ }
+        const body = await api(`/stress/webhook-burst/${burstId}`);
+        setResult({ kind: "burst", body });
+        const all = Object.values(body.tenants) as any[];
+        if (all.length && all.every((t) => t.delivered + t.dead >= t.total)) setBurstId(null);
+      } catch { /* keep polling */ }
     }, 1000);
     return () => clearInterval(id);
   }, [burstId]);
 
   return (
-    <div className="card">
-      <h2>Stress controls</h2>
+    <Card title="Stress controls">
       <div className="row wrap">
-        <button disabled={!!busy} onClick={() => { setBurstId(null); run("50 concurrent opposing transfers", () => post("/stress/transfers?n=50")); }}>
-          50 opposing transfers
+        <button disabled={busy} onClick={() => run(async () => ({ kind: "transfers", body: await post("/stress/transfers?n=50") }))}>
+          50 concurrent opposing transfers
         </button>
-        <button disabled={!!busy} onClick={() => { setBurstId(null); run("100 simultaneous analytics refreshes (cold cache)", () => post("/stress/analytics?n=100&tenant=acme&cold=true")); }}>
+        <button disabled={busy} onClick={() => run(async () =>
+          ({ kind: "analytics", body: await post(`/stress/analytics?n=100&tenant=${selected.name}&cold=true`) }))}>
           100 analytics refreshes
         </button>
-        <button disabled={!!busy} onClick={() => run("Webhook burst", async () => {
+        <button disabled={busy} onClick={() => run(async () => {
           const r = await post("/stress/webhook-burst", { slow_tenant: "globex", healthy_tenant: "acme", events_per_tenant: 200 });
-          setBurstId(r.burst_id);
-          return r;
+          setTimeout(() => setBurstId(r.burst_id), 0);
+          return { kind: "burst", body: { tenants: {} } };
         })}>
           Webhook burst (globex slow, acme healthy)
         </button>
       </div>
-      {busy && <p className="muted">Running: {busy}…</p>}
-      {result && (
-        <>
-          <h3>{result.title}</h3>
-          <pre>{typeof result.body === "string" ? result.body : JSON.stringify(result.body, null, 2)}</pre>
-        </>
-      )}
+      {busy && <p className="note">Running…</p>}
+      {result && <StressSummary result={result} nameOf={nameOf} />}
+    </Card>
+  );
+}
+
+function StressSummary({ result, nameOf }: { result: StressResult; nameOf: (id: string) => string }) {
+  if (result.kind === "error") return <p className="err">{result.message}</p>;
+
+  if (result.kind === "transfers") {
+    const r = result.body;
+    const ok = r.by_status["201"] ?? 0;
+    return (
+      <div className="result">
+        <p><b>{r.requests}</b> transfers in {Math.round(r.wall_ms)} ms: <b>{ok}</b> succeeded, <b>{r.requests - ok}</b> rejected.</p>
+        <table>
+          <thead><tr><th>Account</th><th className="num">Before</th><th className="num">After</th></tr></thead>
+          <tbody>
+            {Object.keys(r.before).map((id) => (
+              <tr key={id}><td>{r.accounts?.[id] ?? "account"}</td><td className="num">{money(r.before[id])}</td><td className="num">{money(r.after[id])}</td></tr>
+            ))}
+          </tbody>
+        </table>
+        <ul className="checks">
+          <Check ok={r.pair_sum_preserved && r.matches_successful_transfers}>Total funds consistent</Check>
+          <Check ok={r.no_negative_balance}>No negative balance</Check>
+        </ul>
+      </div>
+    );
+  }
+
+  if (result.kind === "analytics") {
+    const r = result.body;
+    return (
+      <div className="result">
+        <p>
+          <b>{r.ok}</b> of {r.requests} refreshes answered in {Math.round(r.wall_ms)} ms (p95 {r.latency_ms.p95} ms);
+          the database was queried <b>{r.db_queries_executed}</b> time{r.db_queries_executed === 1 ? "" : "s"}.
+        </p>
+      </div>
+    );
+  }
+
+  const entries = Object.entries(result.body.tenants ?? {}) as [string, any][];
+  return (
+    <div className="result">
+      {entries.length === 0 && <p className="note">Queuing events…</p>}
+      {entries.map(([id, t]) => (
+        <div key={id} className="burst">
+          <div className="row between">
+            <b>{nameOf(id)}</b>
+            <span className="muted small">{num(t.delivered)} / {num(t.total)} delivered{t.p95_ms != null && ` · p95 ${t.p95_ms} ms`}</span>
+          </div>
+          <div className="bar"><div className="COMPLETED" style={{ width: `${t.total ? (t.delivered / t.total) * 100 : 0}%` }} /></div>
+        </div>
+      ))}
     </div>
   );
 }
 
 // ---------------------------------------------------------------- payouts
 
-function Payouts({ tenant }: { tenant: string }) {
-  const [status, setStatus] = useState("");
+function Payouts({ tenant }: { tenant: Tenant }) {
   const [cursors, setCursors] = useState<(string | null)[]>([null]);
   const [page, setPage] = useState<{ items: any[]; next_cursor: string | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const current = cursors[cursors.length - 1];
 
-  useEffect(() => { setCursors([null]); }, [tenant, status]);
+  useEffect(() => { setCursors([null]); }, [tenant.id]);
 
   useEffect(() => {
-    const qs = new URLSearchParams({ limit: "50" });
-    if (current) qs.set("cursor", current);
-    if (status) qs.set("status", status);
-    api(`/tenants/${tenant}/payouts?${qs}`).then((p) => { setPage(p); setError(null); }).catch((e) => setError(String(e)));
-  }, [tenant, status, current]);
+    const load = () => {
+      const qs = new URLSearchParams({ limit: "50" });
+      if (current) qs.set("cursor", current);
+      api(`/tenants/${tenant.id}/payouts?${qs}`).then((p) => { setPage(p); setError(null); }).catch((e) => setError(String(e)));
+    };
+    load();
+    // The first page follows new payouts; deeper pages stay put while you read them.
+    if (current) return;
+    const id = setInterval(load, 3000);
+    return () => clearInterval(id);
+  }, [tenant.id, current]);
 
   return (
-    <div className="card">
-      <div className="row between">
-        <h2>Payouts <span className="muted small">page {cursors.length} · keyset pagination (stable during ingestion)</span></h2>
+    <Card
+      title={`Payouts · ${tenant.name}`}
+      extra={
         <div className="row">
-          <select value={status} onChange={(e) => setStatus(e.target.value)}>
-            <option value="">all statuses</option>
-            <option>CREATED</option><option>SETTLED</option><option>FAILED</option>
-          </select>
-          <button onClick={() => setCursors([null])}>Newest</button>
-          <button disabled={cursors.length <= 1} onClick={() => setCursors(cursors.slice(0, -1))}>← Prev</button>
+          <span className="muted small">Page {cursors.length}</span>
+          <button disabled={cursors.length <= 1} onClick={() => setCursors(cursors.slice(0, -1))}>← Previous</button>
           <button disabled={!page?.next_cursor} onClick={() => setCursors([...cursors, page!.next_cursor])}>Next →</button>
         </div>
-      </div>
+      }
+    >
       {error && <p className="err">{error}</p>}
-      <table>
-        <thead>
-          <tr><th>id</th><th>external_ref</th><th>recipient</th><th>amount</th><th>fee</th><th>status</th><th>reason</th><th>v</th><th>source updated_at</th></tr>
-        </thead>
-        <tbody>
-          {(page?.items ?? []).map((p) => (
-            <tr key={p.id}>
-              <td>{p.id}</td><td>{p.external_ref}</td><td>{p.recipient_account_id}</td>
-              <td>{money(p.amount_cents)}</td><td>{money(p.fee_cents)}</td>
-              <td><span className={`status ${p.status}`}>{p.status}</span></td>
-              <td className="muted">{p.failure_reason ?? ""}</td><td>{p.version}</td>
-              <td className="muted">{p.source_updated_at}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+      {page && page.items.length === 0 && <p className="muted">No payouts yet.</p>}
+      {page && page.items.length > 0 && (
+        <table>
+          <thead>
+            <tr><th>Reference</th><th>Recipient</th><th className="num">Amount</th><th className="num">Fee</th><th>Status</th><th>Reason</th><th>Updated</th></tr>
+          </thead>
+          <tbody>
+            {page.items.map((p) => (
+              <tr key={p.id}>
+                <td>{p.external_ref}</td>
+                <td>{p.recipient_name ?? <span className="muted">Unknown account</span>}</td>
+                <td className="num">{money(p.amount_cents)}</td>
+                <td className="num">{p.fee_cents == null ? "—" : money(p.fee_cents)}</td>
+                <td><Badge status={p.status} /></td>
+                <td className="muted">{p.failure_reason ? (REASON_LABEL[p.failure_reason] ?? title(p.failure_reason)) : ""}</td>
+                <td className="muted">{when(p.updated_at)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Card>
   );
 }

@@ -1,12 +1,12 @@
 import io
-import uuid
 
 import pytest
 
-from pulsepay.services.batches import BadUpload, LineReader
-from pulsepay.domain import MAX_LINE_CHARS, RowError, clean_raw_line, is_header, parse_line, validate_line
+from pulsepay.uploads import BadUpload, UploadStore
+from pulsepay.domain import MAX_LINE_CHARS, RowError, clean_raw_line, is_header, parse_line, seed_id, validate_line
 
 TS = "2026-12-01T00:00:00Z"
+RCP = seed_id("rcp_00001")
 
 
 def test_plain_and_quoted_lines():
@@ -34,10 +34,12 @@ def test_huge_line_is_truncated_and_rejected():
 
 
 def test_validate_line_ok_and_wrong_column_count():
-    row = validate_line(2, f"ext-1,rcp_00001,1500,{TS}")
-    assert (row.line_no, row.external_ref, row.amount_cents) == (2, "ext-1", 1500)
+    row = validate_line(2, f"ext-1,{RCP},1500,{TS}")
+    assert (row.line_no, row.external_ref, row.recipient_account_id, row.amount_cents) == (2, "ext-1", RCP, 1500)
     with pytest.raises(RowError, match="columns"):
-        validate_line(2, "ext-1,rcp_00001,1500")
+        validate_line(2, f"ext-1,{RCP},1500")
+    with pytest.raises(RowError, match="UUID"):
+        validate_line(2, f"ext-1,rcp_00001,1500,{TS}")
 
 
 def test_header_must_match_spec_order():
@@ -45,23 +47,34 @@ def test_header_must_match_spec_order():
     assert not is_header("recipient_account_id,external_ref,amount_cents,updated_at")
 
 
-def test_reader_stores_every_physical_line_raw():
-    text = io.StringIO(
-        "external_ref,recipient_account_id,amount_cents,updated_at\n"
-        f"ok-1,rcp_00001,100,{TS}\n"
-        f'bad-1,"rcp_00002,100,{TS}\n'
+def _save(tmp_path, data: bytes):
+    store = UploadStore(str(tmp_path))
+    saved = store.save(io.BytesIO(data))
+    store.publish(saved, "b1")
+    return store, saved
+
+
+def test_upload_keeps_physical_line_numbers_and_resumes_at_offset(tmp_path):
+    store, saved = _save(tmp_path, (
+        "external_ref,recipient_account_id,amount_cents,updated_at\r\n"
+        f"ok-1,{RCP},100,{TS}\n"
+        f'bad-1,"{RCP},100,{TS}\r'          # bare CR ends a line too
         "bad-2,rcp\x0000003,100\n"
         "\n"
-        f"ok-2,rcp_00004,100,{TS}\n"
-    )
-    reader = LineReader(text)
-    reader.header()
-    batch = uuid.uuid4()
-    rows = reader.chunk(batch, 100)
-    assert [(r[1], r[2].split(",")[0]) for r in rows] == [(2, "ok-1"), (3, "bad-1"), (4, "bad-2"), (6, "ok-2")]
-    assert all(r[0] == batch for r in rows)
+        f"ok-2,{RCP},100,{TS}\n"
+    ).encode())
+    assert (saved.rows_total, saved.header_line) == (4, 1)
+    first, off, line = store.read("b1", saved.data_offset, saved.header_line, 2)
+    assert [(n, r.split(",")[0]) for n, r in first] == [(2, "ok-1"), (3, "bad-1")]
+    rest, off2, line2 = store.read("b1", off, line, 100)
+    assert [(n, r.split(",")[0]) for n, r in rest] == [(4, "bad-2"), (6, "ok-2")]
+    assert "\ufffd" in rest[0][1]                # NUL kept visible
+    assert store.read("b1", off2, line2, 100)[0] == []
 
 
-def test_reader_rejects_missing_header():
-    with pytest.raises(BadUpload):
-        LineReader(io.StringIO(f"ok-1,rcp_00001,100,{TS}\n")).header()
+def test_upload_rejects_missing_header_and_empty_file(tmp_path):
+    with pytest.raises(BadUpload, match="header"):
+        UploadStore(str(tmp_path)).save(io.BytesIO(f"ok-1,{RCP},100,{TS}\n".encode()))
+    with pytest.raises(BadUpload, match="empty"):
+        UploadStore(str(tmp_path)).save(io.BytesIO(b"\n\n"))
+    assert list(tmp_path.iterdir()) == []          # no temp file left behind

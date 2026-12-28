@@ -4,8 +4,11 @@ import pytest
 
 from pulsepay.domain import (
     PayoutRow, RowError, backoff_seconds, decode_cursor, dedupe_latest, encode_cursor,
-    is_retryable_status, parse_timestamp, platform_fee, sign_webhook, validate_row, verify_webhook,
+    is_retryable_status, parse_timestamp, parse_uuid, platform_fee, seed_id, sign_webhook, validate_row,
+    verify_webhook,
 )
+
+RCP = seed_id("rcp_00001")
 
 
 @pytest.mark.parametrize("amount", [1, 49, 50, 99, 100, 149, 150, 12345, 10_000_000_000])
@@ -23,22 +26,24 @@ def test_fee_is_one_percent_half_up():
 
 
 def test_validate_row_ok():
-    r = validate_row(2, 4, "ext-1", "rcp_00001", "1500", "2026-12-01T10:00:00Z")
+    r = validate_row(2, 4, "ext-1", RCP.upper(), "1500", "2026-12-01T10:00:00Z")
     assert r.amount_cents == 1500
+    assert r.recipient_account_id == RCP  # canonical lowercase UUID
     assert r.updated_at == datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
 
 
 @pytest.mark.parametrize("cols,ref,rcp,amt,ts", [
-    (3, "a", "rcp_1", "10", "2026-01-01T00:00:00Z"),       # wrong column count
-    (4, "", "rcp_1", "10", "2026-01-01T00:00:00Z"),        # missing ref
+    (3, "a", RCP, "10", "2026-01-01T00:00:00Z"),       # wrong column count
+    (4, "", RCP, "10", "2026-01-01T00:00:00Z"),        # missing ref
     (4, "a", "", "10", "2026-01-01T00:00:00Z"),            # missing recipient
-    (4, "a", "rcp_1", "-5", "2026-01-01T00:00:00Z"),       # negative
-    (4, "a", "rcp_1", "0", "2026-01-01T00:00:00Z"),        # zero
-    (4, "a", "rcp_1", "12.50", "2026-01-01T00:00:00Z"),    # not integer cents
-    (4, "a", "rcp_1", "abc", "2026-01-01T00:00:00Z"),
-    (4, "a", "rcp_1", "10", "not-a-date"),
-    (4, "a", "rcp_1", "10", ""),
-    (4, "a", "platform_fee_escrow", "10", "2026-01-01T00:00:00Z"),
+    (4, "a", RCP, "-5", "2026-01-01T00:00:00Z"),       # negative
+    (4, "a", RCP, "0", "2026-01-01T00:00:00Z"),        # zero
+    (4, "a", RCP, "12.50", "2026-01-01T00:00:00Z"),    # not integer cents
+    (4, "a", RCP, "abc", "2026-01-01T00:00:00Z"),
+    (4, "a", RCP, "10", "not-a-date"),
+    (4, "a", RCP, "10", ""),
+    (4, "a", "rcp_00001", "10", "2026-01-01T00:00:00Z"),       # a name, not a UUID
+    (4, "a", "1234", "10", "2026-01-01T00:00:00Z"),            # not a UUID
 ])
 def test_validate_row_rejects(cols, ref, rcp, amt, ts):
     with pytest.raises(RowError):
@@ -88,3 +93,14 @@ def test_cursor_roundtrip_and_garbage():
     assert decode_cursor(encode_cursor({"before": 42})) == {"before": 42}
     with pytest.raises(ValueError):
         decode_cursor("!!!not-base64")
+
+
+def test_seed_ids_are_uuid5_of_the_name():
+    # Must match 002_seed.sql: uuid_generate_v5(uuid_generate_v5(uuid_ns_dns(), 'pulsepay'), name)
+    assert seed_id("wallet_alice") == "fadce7f5-e248-58f0-8841-9666f93c40d0"
+    assert seed_id("rcp_00001") == "e4d63015-3fde-5edb-a415-7faed081a1a5"
+
+
+def test_parse_uuid():
+    assert parse_uuid(" E4D63015-3FDE-5EDB-A415-7FAED081A1A5 ") == "e4d63015-3fde-5edb-a415-7faed081a1a5"
+    assert parse_uuid("rcp_00001") is None and parse_uuid("") is None and parse_uuid(None) is None

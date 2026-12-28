@@ -34,7 +34,7 @@ class TransferService:
         with the Idempotency-Key and replayed identically on retry."""
         if from_id == to_id:
             return self._error(422, "same_account", "from and to accounts must differ")
-        accounts = await self._ledger.lock_accounts(conn, [from_id, to_id])
+        accounts = await self._ledger.lock_accounts(conn, [from_id, to_id])  # canonical UUID strings
         missing = [a for a in (from_id, to_id) if a not in accounts]
         if missing:
             return self._error(404, "account_not_found", f"unknown account(s): {', '.join(missing)}")

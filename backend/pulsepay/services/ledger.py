@@ -21,14 +21,14 @@ class Movement(NamedTuple):
     from_account_id: str
     to_account_id: str
     amount_cents: int
-    payout_id: int | None = None
+    payout_id: str | None = None
 
 
 class Ledger:
     async def lock_accounts(self, conn: asyncpg.Connection, ids: Iterable[str]) -> dict[str, asyncpg.Record]:
         rows = await conn.fetch(
             "SELECT id, type, tenant_id, balance_cents FROM accounts "
-            "WHERE id = ANY($1::text[]) ORDER BY id FOR UPDATE",
+            "WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE",
             sorted(set(ids)),
         )
         return {r["id"]: r for r in rows}
@@ -45,14 +45,14 @@ class Ledger:
             deltas[m.to_account_id] += m.amount_cents
         await conn.execute(
             "UPDATE accounts SET balance_cents = balance_cents + d.delta "
-            "FROM unnest($1::text[], $2::bigint[]) AS d(id, delta) WHERE accounts.id = d.id",
+            "FROM unnest($1::uuid[], $2::bigint[]) AS d(id, delta) WHERE accounts.id = d.id",
             list(deltas), list(deltas.values()),
         )
         rows = await conn.fetch(
             """
             INSERT INTO transfers (type, from_account_id, to_account_id, amount_cents, payout_id)
             SELECT t::transfer_type, f, d, a, p
-              FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[], $5::bigint[]) AS u(t, f, d, a, p)
+              FROM unnest($1::text[], $2::uuid[], $3::uuid[], $4::bigint[], $5::uuid[]) AS u(t, f, d, a, p)
             RETURNING id
             """,
             [m.type.value for m in movements], [m.from_account_id for m in movements],

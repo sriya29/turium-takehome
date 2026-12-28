@@ -1,10 +1,10 @@
-import uuid
+from uuid import UUID
 from typing import Annotated
 
 from fastapi import APIRouter, File, Header, Query, UploadFile
 from fastapi.responses import StreamingResponse
 
-from pulsepay.api.deps import Batches, TenantId
+from pulsepay.api.deps import TenantPath, Batches, TenantId
 from pulsepay.api.routers._idempotent import idempotent_response
 from pulsepay.api.schemas import BatchCreatedOut, BatchOut
 
@@ -23,18 +23,19 @@ async def upload_batch(tenant_id: TenantId, batches: Batches, file: UploadFile =
 
 
 @router.get("/tenants/{tenant_id}/payout-batches", response_model=list[BatchOut])
-async def list_batches(tenant_id: str, batches: Batches, limit: int = Query(20, ge=1, le=100)):
+async def list_batches(tenant_id: TenantPath, batches: Batches, limit: int = Query(20, ge=1, le=100)):
     return [BatchOut.from_batch(b) for b in await batches.list(tenant_id, limit)]
 
 
 @router.get("/payout-batches/{batch_id}", response_model=BatchOut)
-async def get_batch(batch_id: uuid.UUID, batches: Batches):
-    return BatchOut.from_batch(await batches.get(batch_id))
+async def get_batch(batch_id: UUID, batches: Batches):
+    return BatchOut.from_batch(await batches.get(str(batch_id)))
 
 
 @router.get("/payout-batches/{batch_id}/errors.csv", response_class=StreamingResponse)
-async def batch_errors(batch_id: uuid.UUID, batches: Batches):
-    """Every rejected line: `line_no, error, raw_line`."""
-    stream = await batches.error_report(batch_id)
+async def batch_errors(batch_id: UUID, batches: Batches):
+    """Every rejected line: `line_no, reason, external_ref, error, raw_line`.
+    reason is INVALID, DUPLICATE, STALE or FINALIZED."""
+    stream = await batches.error_report(str(batch_id))
     return StreamingResponse(stream, media_type="text/csv",
                              headers={"Content-Disposition": f'attachment; filename="batch-{batch_id}-errors.csv"'})

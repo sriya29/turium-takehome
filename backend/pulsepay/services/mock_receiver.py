@@ -18,8 +18,8 @@ from pulsepay.models import MockMode
 DELAY_SECONDS = 10
 
 # Compare-and-set on the payout version: only apply strictly newer versions.
-# Hashes are bucketed 1000 fields per key so Redis stores them as compact
-# listpacks (~15 B/entry) and 500k+ payouts fit easily in 128 MB.
+# Hashes are bucketed by the payout UUID's last 3 hex digits (4096 keys, ~250
+# fields each for 1M payouts) so Redis keeps them as compact listpacks.
 _APPLY = """
 local cur = redis.call('HGET', KEYS[1], ARGV[1])
 if cur and tonumber(cur) >= tonumber(ARGV[2]) then return 0 end
@@ -55,8 +55,8 @@ class MockReceiver:
         data = json.loads(body).get("data", {})
         outcome = "received"
         if "payout_id" in data and "version" in data:
-            pid = int(data["payout_id"])
-            applied = await self._redis.eval(_APPLY, 1, f"mock:ver:{tenant_id}:{pid // 1000}", pid % 1000,
+            pid = str(data["payout_id"]).replace("-", "")
+            applied = await self._redis.eval(_APPLY, 1, f"mock:ver:{tenant_id}:{pid[-3:]}", pid[:-3],
                                              data["version"])
             outcome = "applied" if applied else "ignored_stale"
         await self._redis.hincrby(stats_key, outcome, 1)

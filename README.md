@@ -22,6 +22,8 @@ Services: `postgres` (512 MB, `max_connections=25`), `redis` (128 MB), `migrate`
 
 Seed data: tenants `acme` and `globex` (each with a $1B treasury), demo wallets `wallet_alice` / `wallet_bob` ($1,000 each), 2,000 recipient wallets `rcp_00001…rcp_02000`, and the global `platform_fee_escrow`.
 
+**Ids are UUIDs.** Every primary key is a UUID: tenants, accounts, transfers, batches, payouts and webhook events. Rows created at runtime get UUIDv7, which is time-ordered, so keyset pagination and index locality behave like a sequence. Seed rows get UUIDv5 of their unique `name`, so the CSV generator computes recipient ids offline. Tenants and accounts also have a unique `name` (`acme`, `wallet_alice`, `rcp_00001`): look them up with `GET /tenants` and `GET /accounts?name=`. In a CSV, `recipient_account_id` is the account's UUID. The stress endpoints accept names or ids.
+
 ## Try it
 
 ```bash
@@ -34,6 +36,22 @@ python3 scripts/generate_csv.py --time-shift-hours -24 --out data/stale.csv   # 
 3. Page through payouts while a batch is ingesting.
 4. Toggle a tenant's mock endpoint to 500 or 10s delay, watch retries and dead-lettered events, and use Replay.
 5. Use the stress buttons: 50 opposing transfers, 100 analytics refreshes, and a webhook burst (slow vs healthy tenant).
+
+## Sample CSV
+
+`samples/payouts_sample.csv` is a 19-row file with one row for each case, for manual testing. Download it from the dashboard (**Batch upload → Download sample CSV**), then upload it. Recipients are the seeded wallets `rcp_00001`…`rcp_00005`.
+
+| Line | external_ref | Expected |
+|---|---|---|
+| 2–5 | sample-001 … 004 | SETTLED. Fees: 1500 → 15, 250000 → 2500, 99 → 1, 150 → 2 (1%, half up) |
+| 6, 7 | sample-005 | Line 7 (newer) wins; line 6 is DUPLICATE |
+| 8, 9 | sample-006 | Line 8 (newer) wins; line 9 (older) is DUPLICATE |
+| 10 | sample-007 | Valid UUID but no such account: payout FAILED `recipient_not_found` |
+| 11–19 | sample-bad-* | INVALID: negative, decimal, non-numeric amount; bad timestamp; missing ref; a name instead of a UUID; 3 columns; 5 columns; unclosed quote |
+| 20 | (blank) | Ignored |
+| 21 | sample-010 | SETTLED |
+
+Uploading it again to the same tenant rejects every row as STALE or FINALIZED (older data never overwrites newer).
 
 ## Verify
 
@@ -78,7 +96,8 @@ All four optional items from the brief are implemented. Postgres stays the sourc
 | POST | `/transfers` | `Idempotency-Key` required. Body: `{from_account_id, to_account_id, amount_cents}`. 201 / 404 / 422 `insufficient_funds` / 409 key reused with different payload |
 | POST | `/tenants/:id/payout-batches` | multipart `file`, optional `Idempotency-Key`. Returns 202 with the batch id |
 | GET | `/payout-batches/:id` | status and progress: rows processed / failed, rows per second |
-| GET | `/payout-batches/:id/errors.csv` | streamed error report: `line_no, error, raw_line` |
+| GET | `/payout-batches/:id/errors.csv` | streamed error report: `line_no, reason, external_ref, error, raw_line`; reason is `INVALID`, `DUPLICATE`, `STALE` or `FINALIZED` |
+| GET | `/accounts?name=`, `/accounts/:id` | look an account up by name; balance and opening balance |
 | GET | `/tenants/:id/payouts?limit=&cursor=&status=&external_ref=` | keyset pagination, newest first; `external_ref` is a point lookup |
 | GET | `/tenants/:id/analytics` | 24h volume, failure rate, top 10 recipients (cached, single-flight) |
 | GET | `/system/balance`, `/system/invariants` | total balance vs opening balances; full audit against `transfers` |
@@ -94,16 +113,16 @@ Webhooks are signed `X-PulsePay-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, 
 
 ## Data model
 
-8 tables (`backend/migrations/001_schema.sql`), mirrored by enums and dataclasses in `backend/pulsepay/models.py`:
+7 tables (`backend/migrations/001_schema.sql`), mirrored by enums and dataclasses in `backend/pulsepay/models.py`. Every `id` is a UUID:
 
 | Table | Purpose |
 |---|---|
-| `tenants` | Merchant, webhook URL and signing secret |
-| `accounts` | `TREASURY` (per tenant) / `WALLET` / `ESCROW`; `balance_cents ≥ 0`, `opening_balance_cents` |
+| `tenants` | Merchant: unique `name`, webhook URL and signing secret |
+| `accounts` | Unique `name`; `TREASURY` (per tenant) / `WALLET` / `ESCROW` (exactly one); `balance_cents ≥ 0`, `opening_balance_cents` |
 | `transfers` | Every money movement: `P2P`, or a settled payout's `PAYOUT` + `FEE` |
 | `idempotency_keys` | Idempotency-Key → request hash + stored response |
-| `batches` | One per uploaded CSV: `QUEUED → PROCESSING → SETTLING → COMPLETED`, row counters |
-| `batch_rows` | Raw CSV lines: pending (`error IS NULL`), or failed with a reason (= the error CSV) |
+| `batches` | One per uploaded CSV: `QUEUED → PROCESSING → SETTLING → COMPLETED`, row counters, and the worker's read checkpoint into the saved file (`file_offset`, `file_line`) |
+| `failed_batch_rows` | Rejected lines (= the error CSV): `reason`, `error` detail, `external_ref` when parsed, `raw`. Applied lines need no row: their payout has `batch_id` and `external_ref` |
 | `payouts` | One per `(tenant, external_ref)`: `CREATED → SETTLED / FAILED`, `version` for webhooks |
 | `webhook_events` | Outbox: `PENDING → DELIVERED / DEAD / SUPERSEDED`, attempts, latency |
 

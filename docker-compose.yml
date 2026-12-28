@@ -153,6 +153,8 @@ services:
     environment:
       <<: *app-env
       DB_POOL_MAX: "8"
+    volumes:
+      - uploads:/data/uploads   # uploaded CSVs, read by the worker
     ports:
       - "8000:8000"
     healthcheck:
@@ -167,6 +169,8 @@ services:
     environment:
       <<: *app-env
       DB_POOL_MAX: "4"
+    volumes:
+      - uploads:/data/uploads
     depends_on:
       <<: *app-deps
       temporal:
@@ -181,5 +185,6 @@ services:
 
 volumes:
   pgdata:
+  uploads:
   natsdata:
   temporaldata:

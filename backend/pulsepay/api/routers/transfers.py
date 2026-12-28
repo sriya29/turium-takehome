@@ -17,5 +17,6 @@ IdempotencyKey = Annotated[str, Header(alias="Idempotency-Key", min_length=1, ma
 async def create_transfer(body: TransferIn, idempotency_key: IdempotencyKey, transfers: Transfers):
     """Peer-to-peer wallet transfer. Retrying with the same Idempotency-Key
     returns the original response (header `Idempotent-Replayed: true`)."""
-    result = await transfers.create(idempotency_key, body.from_account_id, body.to_account_id, body.amount_cents)
+    result = await transfers.create(idempotency_key, str(body.from_account_id), str(body.to_account_id),
+                                    body.amount_cents)
     return idempotent_response(result)

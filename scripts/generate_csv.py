@@ -21,9 +21,15 @@ import argparse
 import csv
 import os
 import random
+import uuid
 from datetime import datetime, timedelta, timezone
 
-RECIPIENTS = 2000  # matches the seeded accounts rcp_00001 .. rcp_02000
+# The seeded recipient wallets rcp_00001 .. rcp_02000. Seed ids are
+# UUIDv5(UUIDv5(DNS, "pulsepay"), name) (backend/migrations/002_seed.sql),
+# so their account ids can be computed here without a database.
+RECIPIENTS = 2000
+_NS = uuid.uuid5(uuid.NAMESPACE_DNS, "pulsepay")
+RECIPIENT_IDS = [str(uuid.uuid5(_NS, f"rcp_{n:05d}")) for n in range(1, RECIPIENTS + 1)]
 
 
 def main() -> None:
@@ -54,12 +60,12 @@ def main() -> None:
         w.writerow(["external_ref", "recipient_account_id", "amount_cents", "updated_at"])
         for i in range(args.rows):
             roll = rng.random()
-            recipient = f"rcp_{rng.randint(1, RECIPIENTS):05d}"
+            recipient = RECIPIENT_IDS[rng.randrange(RECIPIENTS)]
             amount = str(int(rng.lognormvariate(8.5, 1.0)) + 1)  # median ~$50, long tail
 
             if roll < args.malformed:
                 counts["malformed"] += 1
-                kind = rng.randrange(8)
+                kind = rng.randrange(9)
                 ref = f"{args.ref_prefix}-bad-{i:09d}"
                 row = {
                     0: [ref, recipient, amount],                                   # missing column
@@ -70,6 +76,7 @@ def main() -> None:
                     5: [ref, recipient, amount, "31/12/2026 25:61"],               # bad timestamp
                     6: ["", recipient, amount, ts_str(base)],                      # missing ref
                     7: [ref + " ;DROP TABLE", "", amount, ts_str(base)],           # junk ref, no recipient
+                    8: [ref, f"rcp_{rng.randint(1, RECIPIENTS):05d}", amount, ts_str(base)],  # name, not a UUID
                 }[kind]
                 w.writerow(row)
                 continue
@@ -89,7 +96,7 @@ def main() -> None:
                 issued.append((ref, ts))
 
             if rng.random() < args.unknown_recipient:
-                recipient = f"rcp_9{rng.randint(0, 9999):04d}x"
+                recipient = str(uuid.UUID(int=rng.getrandbits(128), version=4))  # valid, but no such account
                 counts["unknown_recipient"] += 1
             w.writerow([ref, recipient, amount, ts_str(ts)])
 

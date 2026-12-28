@@ -14,8 +14,6 @@ import { check, fail } from "k6";
 import { Counter } from "k6/metrics";
 
 const BASE = __ENV.BASE_URL || "http://localhost:8000";
-const A = "wallet_alice";
-const B = "wallet_bob";
 const replayMismatches = new Counter("idempotent_replay_mismatches");
 const invariantViolations = new Counter("invariant_violations");
 const analyticsDbQueries = new Counter("analytics_db_queries");
@@ -50,13 +48,25 @@ export const options = {
   },
 };
 
+// Ids are UUIDs: look the demo accounts and tenant up by name once.
+const accountId = (name) => http.get(`${BASE}/accounts?name=${name}`).json()[0].id;
+
 export function setup() {
   const bal = http.get(`${BASE}/system/balance`).json();
   if (!bal.consistent) fail("system inconsistent before the test");
-  return { minted: bal.total_minted_cents, analyticsQueries: analyticsQueriesSoFar() };
+  const acme = http.get(`${BASE}/tenants`).json().find((t) => t.name === "acme").id;
+  return {
+    minted: bal.total_minted_cents,
+    analyticsQueries: analyticsQueriesSoFar(),
+    a: accountId("wallet_alice"),
+    b: accountId("wallet_bob"),
+    acme,
+  };
 }
 
-export function transfers() {
+export function transfers(data) {
+  const A = data.a;
+  const B = data.b;
   const forward = Math.random() < 0.5;
   const body = JSON.stringify({
     from_account_id: forward ? A : B,
@@ -79,15 +89,15 @@ function sortKeys(o) {
   return Object.keys(o).sort().reduce((acc, k) => ({ ...acc, [k]: o[k] }), {});
 }
 
-export function analytics() {
-  const res = http.get(`${BASE}/tenants/acme/analytics`);
+export function analytics(data) {
+  const res = http.get(`${BASE}/tenants/${data.acme}/analytics`);
   check(res, { "analytics 200": (r) => r.status === 200 });
 }
 
-export function explorer() {
+export function explorer(data) {
   let cursor = null;
   for (let page = 0; page < 5; page++) {
-    const res = http.get(`${BASE}/tenants/acme/payouts?limit=100${cursor ? `&cursor=${cursor}` : ""}`);
+    const res = http.get(`${BASE}/tenants/${data.acme}/payouts?limit=100${cursor ? `&cursor=${cursor}` : ""}`);
     if (!check(res, { "payouts 200": (r) => r.status === 200 })) return;
     cursor = res.json().next_cursor;
     if (!cursor) return;

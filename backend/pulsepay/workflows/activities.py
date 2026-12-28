@@ -1,9 +1,7 @@
 """Activities of BatchPipeline. Each loops over small Postgres transactions,
 heartbeating after every chunk. If the worker dies, the heartbeat stops,
 Temporal retries the activity (on this worker after restart, or any other),
-and the loop simply continues from what is still pending in Postgres."""
-
-import uuid
+and the loop simply continues from the checkpoint stored in Postgres."""
 
 import asyncpg
 from temporalio import activity
@@ -25,7 +23,7 @@ class BatchActivities:
 
     @activity.defn(name="ingest_batch")
     async def ingest_batch(self, batch_id: str) -> int:
-        bid = uuid.UUID(batch_id)
+        bid = batch_id
         batch = await self._batch(bid)
         if batch.status in (BatchStatus.QUEUED, BatchStatus.PROCESSING):
             await self._pool.execute(
@@ -34,16 +32,12 @@ class BatchActivities:
             while await with_pg_retry(lambda: self._ingestor.process_chunk(bid, batch.tenant_id)):
                 activity.heartbeat()
                 await self._progress(bid)
-            batch = await self._batch(bid)
-            if batch.status == BatchStatus.PROCESSING:
-                # Some rows are still locked by an older attempt that has not died yet.
-                raise ApplicationError("rows still being processed by another attempt")
         await self._progress(bid)
         return batch.rows_total
 
     @activity.defn(name="settle_batch")
     async def settle_batch(self, batch_id: str) -> int:
-        bid = uuid.UUID(batch_id)
+        bid = batch_id
         batch = await self._batch(bid)
         if batch.status == BatchStatus.COMPLETED:
             return 0
@@ -60,18 +54,18 @@ class BatchActivities:
 
     @activity.defn(name="complete_batch")
     async def complete_batch(self, batch_id: str) -> None:
-        bid = uuid.UUID(batch_id)
+        bid = batch_id
         if not await self._settler.complete(bid):
             raise ApplicationError("batch has unsettled payouts")
         await self._progress(bid)
 
-    async def _batch(self, bid: uuid.UUID) -> Batch:
+    async def _batch(self, bid: str) -> Batch:
         row = await self._pool.fetchrow("SELECT * FROM batches WHERE id = $1", bid)
         if row is None:
             raise ApplicationError(f"batch {bid} not found", non_retryable=True)
         return Batch.from_row(row)
 
-    async def _progress(self, bid: uuid.UUID) -> None:
+    async def _progress(self, bid: str) -> None:
         """Live progress for the dashboard (best effort)."""
         b = await self._batch(bid)
         await self._bus.publish_event(ui_subject(b.tenant_id, "batch"), b.progress_view())

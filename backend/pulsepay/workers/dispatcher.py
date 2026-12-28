@@ -95,7 +95,7 @@ class TenantLane:
             return set()
         rows = await self.pool.fetch(
             """
-            SELECT c.id FROM unnest($1::bigint[], $2::bigint[], $3::int[]) AS c(id, payout_id, version)
+            SELECT c.id FROM unnest($1::uuid[], $2::uuid[], $3::int[]) AS c(id, payout_id, version)
              WHERE EXISTS (SELECT 1 FROM webhook_events d
                             WHERE d.payout_id = c.payout_id AND d.status = 'DELIVERED'
                               AND d.payout_version > c.version)
@@ -107,7 +107,7 @@ class TenantLane:
         if ids:
             await self.pool.execute(
                 "UPDATE webhook_events SET status = 'SUPERSEDED', last_error = 'newer payout version already delivered' "
-                "WHERE id = ANY($1::bigint[]) AND status = 'PENDING'",
+                "WHERE id = ANY($1::uuid[]) AND status = 'PENDING'",
                 list(ids),
             )
         return ids
@@ -126,7 +126,7 @@ class TenantLane:
             UPDATE webhook_events w
                SET next_attempt_at = GREATEST(b.older_due, now()), attempts = w.attempts - 1
               FROM (SELECT c.id, MAX(o.next_attempt_at) AS older_due
-                      FROM unnest($1::bigint[], $2::bigint[], $3::int[]) AS c(id, payout_id, version)
+                      FROM unnest($1::uuid[], $2::uuid[], $3::int[]) AS c(id, payout_id, version)
                       JOIN webhook_events o
                         ON o.payout_id = c.payout_id AND o.status = 'PENDING' AND o.payout_version < c.version
                      GROUP BY c.id) b
@@ -212,20 +212,20 @@ class TenantLane:
             if delivered:
                 await conn.execute(
                     "UPDATE webhook_events w SET status = 'DELIVERED', last_latency_ms = u.lat, last_error = NULL "
-                    "FROM unnest($1::bigint[], $2::int[]) AS u(id, lat) "
+                    "FROM unnest($1::uuid[], $2::int[]) AS u(id, lat) "
                     "WHERE w.id = u.id AND w.status = 'PENDING'",
                     cols(delivered, 0), cols(delivered, 2))
             if retry:
                 await conn.execute(
                     "UPDATE webhook_events w SET next_attempt_at = now() + make_interval(secs => u.delay), "
                     "last_error = u.err, last_latency_ms = u.lat "
-                    "FROM unnest($1::bigint[], $2::float8[], $3::text[], $4::int[]) AS u(id, delay, err, lat) "
+                    "FROM unnest($1::uuid[], $2::float8[], $3::text[], $4::int[]) AS u(id, delay, err, lat) "
                     "WHERE w.id = u.id AND w.status = 'PENDING'",
                     cols(retry, 0), cols(retry, 1), cols(retry, 3), cols(retry, 4))
             if dead:
                 await conn.execute(
                     "UPDATE webhook_events w SET status = 'DEAD', last_error = u.err, last_latency_ms = u.lat "
-                    "FROM unnest($1::bigint[], $2::text[], $3::int[]) AS u(id, err, lat) "
+                    "FROM unnest($1::uuid[], $2::text[], $3::int[]) AS u(id, err, lat) "
                     "WHERE w.id = u.id AND w.status = 'PENDING'",
                     cols(dead, 0), cols(dead, 2), cols(dead, 3))
                 log(logger, "webhooks dead-lettered", tenant=self.tenant_id, count=len(dead), last_error=dead[-1][2])
@@ -237,7 +237,7 @@ class TenantLane:
                 await conn.execute(
                     "UPDATE webhook_events n SET next_attempt_at = now() "
                     "FROM webhook_events f "
-                    "WHERE f.id = ANY($1::bigint[]) AND f.payout_id IS NOT NULL "
+                    "WHERE f.id = ANY($1::uuid[]) AND f.payout_id IS NOT NULL "
                     "AND n.payout_id = f.payout_id AND n.status = 'PENDING' "
                     "AND n.payout_version > f.payout_version AND n.next_attempt_at > now()",
                     finished)

@@ -6,10 +6,92 @@ Working log for the take-home. Newest first within each section.
 
 | Area | State |
 |---|---|
-| Bonus points (Temporal, NATS JetStream, verification suite, observability) | **done**, verified; not yet committed |
-| OOP restructure (routers / service classes / response models) | **done**, verified; not yet committed |
-| Data model redesign | **done**, verified; not yet committed |
+| Batch rows: file checkpoint + failed rows | in progress; verifying on `pulsepay-v9` |
+| All ids are UUIDs | **done**, verified; not yet committed |
+| Bonus points (Temporal, NATS JetStream, verification suite, observability) | done, pushed (`8027383`) |
+| OOP restructure (routers / service classes / response models) | done, pushed (`8027383`) |
+| Data model redesign | done, pushed (`8027383`) |
 | Initial implementation (all PDF requirements) | done, pushed (`0d65787`) |
+
+## Batch rows: file checkpoint + failed rows
+
+`batch_rows` was both the worker's queue and the error report, and it kept only a free-text error for failed lines. The user asked for more detail, a "failed" name and a simpler design. A first version split it into `pending_batch_rows` + `failed_batch_rows`; the user found the pending table odd, so the queue was replaced by a checkpoint.
+
+### Decisions
+| # | Decision | Why |
+|---|---|---|
+| 1 | The upload saves the CSV to a volume shared by the api and the worker (`UploadStore`), normalized to one `\n`-terminated cleaned line per physical line | The worker can resume at a byte offset. On more than one host this becomes an object store with the same save/read interface |
+| 2 | **No queue table.** `batches.file_offset` / `file_line` are the read checkpoint, advanced in the same transaction as the chunk's effects | Crash-safe: the checkpoint rolls back with the chunk, so a retry re-reads the same lines. Locking the batch row serializes a retried attempt behind a zombie one |
+| 3 | **`failed_batch_rows(batch_id, line_no, reason, error, external_ref, raw)`** holds only rejected lines | The only per-line data worth keeping; applied lines are already in `payouts` (`batch_id`, `external_ref`) |
+| 4 | `reason` enum: `INVALID`, `DUPLICATE`, `STALE`, `FINALIZED`; `error` keeps the detail; `external_ref` when the line parsed | Filter and count by cause; match a rejected row to the merchant's record |
+| 5 | No new endpoint or counters: the error CSV gains `reason` and `external_ref`; `pulsepay_batch_rows_total` is labelled per reason | Reuses what exists |
+| 6 | Trade-off: one batch is ingested by one worker at a time (chunks are sequential) | Batches still run in parallel. Throughput went up anyway: no 500k-row COPY and no per-line deletes |
+
+### Measured (500k rows, fresh DB)
+| | `batch_rows` queue (UUID run) | Checkpoint |
+|---|---|---|
+| Upload | 6s | **2s** |
+| Ingest + settle | 58s | **47s** |
+| Postgres peak memory | 455 MB | **334 MB** |
+
+Failed rows: 15,740 = `rows_failed` (4,976 INVALID, 837 DUPLICATE, 9,927 STALE). The final checkpoint was `file_line` 500,001 and `file_offset` = file size.
+
+### Issue found while verifying
+- The Docker VM's 30 GB disk filled up with old test databases, and Postgres crashed with "No space left on device". At the user's request, the stopped stacks `pulsepay-v2` … `v7` and `turium-takehome` (containers and volumes) were deleted, freeing ~26 GB. `pulsepay-v8` is kept, stopped.
+
+### Tasks
+- [x] Schema: checkpoint columns on `batches`, `failed_batch_rows` + `row_failure` enum, no queue table
+- [x] `UploadStore`, upload service, ingestor, activities, `uploads` volume, Dockerfile
+- [x] Error CSV `line_no, reason, external_ref, error, raw_line`; verify.py checks reasons; unit tests for save/resume
+- [x] 500k benchmark
+- [x] Sample CSVs in `samples/` (one line per outcome, expected results in the README), served at `/samples/…`, with upload and download buttons in the dashboard
+- [x] Dashboard shows names, never ids: payouts by reference and recipient name, batches by file name and time, dead webhooks by payout reference, stress results as plain-language summaries with ✓/✗ checks. API adds `recipient_name` (payouts), `external_ref` (dead events), account names (opposing-transfers stress)
+- [x] Dashboard trimmed to exactly PDF section 3 (batch upload + progress + error CSV, paginated payouts + live Total System Balance, per-tenant mock modes + latencies + failed events with Replay, the three stress buttons) plus one "Download sample CSV" link. Removed: analytics card, tool links, fees/treasury tiles, payout filters/search, extra webhook counters, Replay all, the re-upload sample
+- [x] Manual test in Chrome of every PDF section 3 item: sample download, upload + live progress + error CSV (results match the README table), stale re-upload (19/19 rejected), payouts table, live balance, 50 opposing transfers (funds consistent), 100 analytics refreshes (1 DB query), webhook burst (acme 200/200 in ~1s while globex at 10s/event), 500 mode → failed events after 6 attempts → Replay. Fixed: the payouts table never refreshed (first page now polls every 3s); the upload message stayed after switching tenant
+- [ ] `verify.py --chaos` on `pulsepay-v9` (stopped while the user tests manually)
+- [ ] Commit and push (waiting for approval)
+
+## All ids are UUIDs
+
+Goal: every primary key is a UUID. Values the client chooses, `external_ref` and `Idempotency-Key`, stay text.
+
+### Decisions
+| # | Decision | Why |
+|---|---|---|
+| 1 | Rows created at runtime get **UUIDv7**, from a `uuid_generate_v7()` SQL function (Postgres 16 has none built in) | Time-ordered: new rows sort after old ones, so keyset pagination keeps its guarantees and B-tree inserts stay local. UUIDv4 would break both |
+| 2 | Seed rows get **UUIDv5(UUIDv5(DNS, "pulsepay"), name)** | Deterministic: the CSV generator computes recipient ids offline, with no database round trip |
+| 3 | `tenants.name` becomes unique; `accounts` gains a unique `name` (chosen by the user) | People and scripts refer to `acme`, `wallet_alice` and `rcp_00001` by name; `GET /accounts?name=` and `GET /tenants` resolve them |
+| 4 | asyncpg decodes `uuid` as canonical strings, using a binary codec | Ids stay plain strings in Python (dict keys, JSON, comparisons). A binary codec also works for `COPY` |
+| 5 | API path ids are typed `UUID`: malformed → 422, unknown → 404. Hot read paths validate only the format | Strict contract without an extra query on paths the dashboard polls |
+| 6 | CSV `recipient_account_id` must be a UUID; a name or other junk is an error row; a valid but unknown UUID → FAILED `recipient_not_found` | The column holds an account id, and ids are UUIDs |
+| 7 | Escrow is found by `type = 'ESCROW'`, now unique by index, not by a hard-coded id | No magic ids in code |
+| 8 | Stress endpoints accept a name or an id | They are demo controls behind dashboard buttons |
+| 9 | The dashboard shows the *last* 8 characters of an id | UUIDv7s created close together share their first characters |
+| 10 | Mock receiver version hashes are bucketed by the UUID's last 3 hex digits | Replaces `payout_id // 1000`, keeping the Redis hashes compact |
+
+### Tasks
+- [x] Schema: UUID keys, `uuid_generate_v7()`, `accounts.name`, unique tenant name, one-escrow index; trace_context folded into 001 (`003_trace_context.sql` removed)
+- [x] Seed: UUIDv5 ids from names; webhook URLs built from tenant ids
+- [x] Code: `uuid[]` array casts, UUID cursor, name lookups, escrow by type, receiver buckets, analytics recipient names
+- [x] API: UUID path/body types, `GET /accounts?name=`, UUID response models
+- [x] CSV generator, `verify.py`, k6 and dashboard resolve names to ids
+- [x] Unit tests: 48 pass (seed ids match SQL, UUID parsing, recipient must be a UUID)
+- [x] `verify.py --chaos`: all checks pass (`pulsepay-v5`); k6 passes (0 errors, 0 replay mismatches, 8 analytics DB queries)
+- [ ] Commit and push (waiting for approval)
+
+### Issues found while verifying
+- `GET /accounts?name=` returned 500: the `Account` dataclass lacked the new `name` column, so the response model failed validation. Added it.
+- Every CSV upload returned 500 ("no binary format encoder for type uuid"). `COPY` uses binary format, and the first UUID codec was text-only. It is now a binary codec that converts the 16 bytes to and from canonical strings.
+- The "worker metrics reach Prometheus" check failed once: right after a worker restart, the counter only existed after the next 5s scrape. The check now polls for up to 20s.
+
+### Measured (500k rows, fresh DB, dashboard polling simulated)
+| | Integer ids | UUIDs |
+|---|---|---|
+| Processing | 51s, 12.3k rows/s | 58s, 10.1k rows/s |
+| Total | 120s | 142s |
+| CSV size | 27 MB | 41 MB |
+
+UUIDs cost ~18% here: larger keys and indexes, a bigger file, and per-id conversion in Python on a 0.5-CPU worker. Still within the 144s original baseline. Peak memory unchanged (api 78 MB, worker 78 MB). Databases: `pulsepay-v5` (verify run) and `pulsepay-v6` (benchmark) are new volumes, nothing deleted.
 
 ## Bonus points (done)
 
@@ -41,7 +123,7 @@ Goal: all four optional items from section 6 of the brief, without moving money 
 - [x] Compose: `nats`, `temporal`, `jaeger`, `prometheus`, `k6` (profile `load`); `observability/prometheus.yml`
 - [x] Dashboard: live batch progress and webhook refresh over SSE, links to Temporal / Jaeger / Prometheus / API docs
 - [x] Tests: 4 new unit tests (45 total); `verify.py` observability + outage checks; k6 passes
-- [ ] Commit and push (waiting for approval)
+- [x] Commit and push (`8027383`)
 
 ### Issues found while verifying
 - **Temporal container exited at start**: "unable to open database file" (SQLite reports it as "out of memory (14)"). The named volume is root-owned and the image runs as `temporal`. Fixed with `user: root` for that container.
@@ -88,7 +170,7 @@ Goal: separate HTTP, business logic and background processes; one class per area
 - [x] Worker classes: `BatchIngestor`, `Settler`, `Dispatcher`
 - [x] Update Dockerfile / compose entry points (`pulsepay.api.app:app`, `pulsepay.workers.worker`, `pulsepay.workers.dispatcher`), requirements, README
 - [x] Verify: 41 unit tests; `verify.py --chaos` ALL CHECKS PASSED on the rebuilt stack; manual smoke test of every endpoint, error codes, idempotent replay, `/docs`
-- [ ] Commit and push (waiting for approval)
+- [x] Commit and push (`8027383`)
 
 ## Data model redesign (done)
 
@@ -107,7 +189,7 @@ Goal: the simplest schema that still covers every functional requirement in the 
 | 8 | Payout lifecycle stays `CREATED → SETTLED / FAILED` (no in-progress state) | Settlement is one transaction; no in-between state is ever visible |
 | 9 | `idempotency_keys(key PK, request_hash, response_code, response_body, created_at)`; no `scope` column | The method and path go into `request_hash`, so a key reused on another endpoint gets 409 |
 | 10 | `payout_batches` → **`batches`**, status `QUEUED → PROCESSING → SETTLING → COMPLETED`, counters reduced to `rows_total / rows_processed / rows_failed` | Covers the PDF's progress, errors and throughput |
-| 11 | `batch_staging` + `batch_row_errors` → **`batch_rows(batch_id, line_no, raw, error)`** | Pending rows have `error IS NULL`; applied rows are deleted in the same transaction; failed rows keep `error` and form the error CSV |
+| 11 | ~~`batch_staging` + `batch_row_errors` → `batch_rows(batch_id, line_no, raw, error)`~~ superseded: see "Batch rows" below | Pending rows have `error IS NULL`; applied rows are deleted in the same transaction; failed rows keep `error` and form the error CSV |
 | 12 | No batch lease: chunks are claimed with `FOR UPDATE SKIP LOCKED` | Locks vanish with a killed worker's connection, so recovery is immediate and parallel workers are safe |
 | 13 | Drop the `payout_stats_hourly` rollup; analytics reads `payouts` through a covering index, behind the Redis cache | Simpler, and the 24h window is now exact. Cost: a cold query takes ~1s at 500k payouts |
 | 14 | `webhook_events`: drop `event_type` (it's in the payload), `last_status_code` and `delivered_at`; keep `last_latency_ms` as the only latency store (no Redis list) | One source of truth for latencies |
@@ -130,7 +212,7 @@ Goal: the simplest schema that still covers every functional requirement in the 
 - [x] Full suite including chaos: ALL CHECKS PASSED on a fresh database (re-run after the stats fix: passed)
 - [x] Webhook stats made cheap at any backlog (see Issues)
 - [x] README (data model section) and ARCHITECTURE updated
-- [ ] Commit and push (waiting for approval)
+- [x] Commit and push (`8027383`)
 
 ### Issues found while verifying
 - `payout_status = text`: Postgres enum columns can't be compared with a `::text` parameter. Fixed by typing the payouts filter parameter as `::payout_status`.

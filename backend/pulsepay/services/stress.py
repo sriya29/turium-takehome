@@ -20,6 +20,7 @@ from pulsepay.errors import NotFound
 from pulsepay.models import MockMode
 from pulsepay.services.analytics import DB_QUERY_COUNTER, AnalyticsService
 from pulsepay.services.idempotency import IdempotencyConflict
+from pulsepay.services.system import SystemService
 from pulsepay.services.transfers import TransferService
 
 MAX_BURST_EVENTS = 5_000
@@ -35,8 +36,10 @@ def _percentiles(samples: list[float]) -> dict:
 
 class StressService:
     def __init__(self, pool: asyncpg.Pool, redis: aioredis.Redis,
-                 transfers: TransferService, analytics: AnalyticsService, bus: EventBus) -> None:
+                 transfers: TransferService, analytics: AnalyticsService, bus: EventBus,
+                 system: SystemService) -> None:
         self._pool = pool
+        self._system = system  # resolves names (wallet_alice, acme) to ids
         self._redis = redis
         self._bus = bus
         self._transfers = transfers
@@ -46,7 +49,8 @@ class StressService:
         """n concurrent transfers, half A->B and half B->A, with amounts large
         enough that some must be rejected for insufficient funds. Then replays a
         few with the same Idempotency-Key, and reuses one key with a different
-        payload (must be 409)."""
+        payload (must be 409). a and b are account names or ids."""
+        a, b = await self._system.account_id(a), await self._system.account_id(b)
         before = await self._balances(a, b)
         if len(before) != 2:
             raise NotFound("accounts not found")
@@ -89,6 +93,7 @@ class StressService:
             "after": after,
             "pair_sum_preserved": sum(before.values()) == sum(after.values()),
             "matches_successful_transfers": after == expected,
+            "accounts": await self._names(a, b),
             "no_negative_balance": all(v >= 0 for v in after.values()),
             "idempotent_replays_returned_original": all(
                 rep[0] == orig[0] and rep[1] == orig[1] and rep[3] for rep, orig in zip(replays, results[:5])),
@@ -98,6 +103,7 @@ class StressService:
     async def analytics_refreshes(self, n: int, tenant_id: str, cold: bool) -> dict:
         """n simultaneous dashboard refreshes. cold=True drops the cache first:
         the worst case (thundering herd on an empty cache)."""
+        tenant_id = await self._system.tenant_id(tenant_id)
         if cold:
             await self._redis.delete(self._analytics.cache_key(tenant_id))
         q_before = int(await self._redis.get(DB_QUERY_COUNTER) or 0)
@@ -132,6 +138,7 @@ class StressService:
         with burst_status(): the healthy tenant drains in about a second while
         the slow one crawls at 10s per request."""
         n = max(1, min(events_per_tenant, MAX_BURST_EVENTS))
+        slow_tenant, healthy_tenant = await self._system.tenant_id(slow_tenant), await self._system.tenant_id(healthy_tenant)
         if set_slow_mode:
             await self._redis.set(f"mock:mode:{slow_tenant}", MockMode.DELAY.value)
             await self._redis.set(f"mock:mode:{healthy_tenant}", MockMode.OK.value)
@@ -162,12 +169,17 @@ class StressService:
                        percentile_disc(0.5) WITHIN GROUP (ORDER BY last_latency_ms) AS p50_ms,
                        percentile_disc(0.95) WITHIN GROUP (ORDER BY last_latency_ms) AS p95_ms
                   FROM webhook_events
-                 WHERE id BETWEEN $1 AND $2 AND tenant_id = $3 AND payload->>'type' = 'test.burst'
+                 WHERE id BETWEEN $1::uuid AND $2::uuid AND tenant_id = $3
+                   AND payload->>'type' = 'test.burst' AND payload->>'burst_id' = $4
                 """,
-                lo, hi, tenant)
+                lo, hi, tenant, burst_id)
             out[tenant] = dict(row)
         return {"burst_id": burst_id, "tenants": out}
 
+    async def _names(self, a: str, b: str) -> dict[str, str]:
+        rows = await self._pool.fetch("SELECT id, name FROM accounts WHERE id = ANY($1::uuid[])", [a, b])
+        return {r["id"]: r["name"] for r in rows}
+
     async def _balances(self, a: str, b: str) -> dict[str, int]:
-        rows = await self._pool.fetch("SELECT id, balance_cents FROM accounts WHERE id = ANY($1::text[])", [a, b])
+        rows = await self._pool.fetch("SELECT id, balance_cents FROM accounts WHERE id = ANY($1::uuid[])", [a, b])
         return {r["id"]: r["balance_cents"] for r in rows}

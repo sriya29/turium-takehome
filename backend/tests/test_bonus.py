@@ -26,10 +26,10 @@ def test_root_sampler_traces_write_requests_only():
 
 def test_batch_progress_view_is_json_ready():
     started = datetime.now(timezone.utc) - timedelta(seconds=10)
-    b = Batch(id=uuid.uuid4(), tenant_id="acme", filename="f.csv", status=BatchStatus.PROCESSING, rows_total=1000,
+    b = Batch(id=str(uuid.uuid4()), tenant_id=str(uuid.uuid4()), filename="f.csv", status=BatchStatus.PROCESSING, rows_total=1000,
               rows_processed=500, rows_failed=3, created_at=started, started_at=started, finished_at=None)
     v = b.progress_view()
-    assert v["id"] == str(b.id) and v["status"] == "PROCESSING"
+    assert v["id"] == b.id and v["status"] == "PROCESSING"
     assert v["progress"] == 0.5
     assert 40 <= v["rows_per_second"] <= 55
     assert isinstance(v["created_at"], str)

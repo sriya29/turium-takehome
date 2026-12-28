@@ -24,9 +24,10 @@ from pulsepay.metrics import HTTP_LATENCY, HTTP_REQUESTS
 from pulsepay.telemetry import setup_tracing
 
 STATIC_DIR = pathlib.Path(__file__).resolve().parents[2] / "static"  # the built React dashboard
+SAMPLES_DIR = pathlib.Path(__file__).resolve().parents[2] / "samples"  # sample CSVs (repo samples/)
 
 ROUTERS = (system, transfers, batches, payouts, analytics, webhooks, events, mock_webhook, stress)
-UNTRACKED_PREFIXES = ("/assets", "/metrics")
+UNTRACKED_PREFIXES = ("/assets", "/metrics", "/samples")
 
 
 @asynccontextmanager
@@ -81,6 +82,9 @@ def create_app() -> FastAPI:
     async def prometheus_metrics():
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
+    if SAMPLES_DIR.is_dir():
+        app.mount("/samples", StaticFiles(directory=SAMPLES_DIR), name="samples")
+
     if (STATIC_DIR / "index.html").exists():
         app.mount("/assets", StaticFiles(directory=STATIC_DIR / "assets"), name="assets")
 
@@ -91,7 +95,7 @@ def create_app() -> FastAPI:
     if tracing:
         from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
         # The mock receiver traces itself, and only sampled deliveries (see routers/mock_webhook.py).
-        FastAPIInstrumentor.instrument_app(app, excluded_urls="health,metrics,assets,events,mock-webhook",
+        FastAPIInstrumentor.instrument_app(app, excluded_urls="health,metrics,assets,samples,events,mock-webhook",
                                            exclude_spans=["receive", "send"])
     return app
 

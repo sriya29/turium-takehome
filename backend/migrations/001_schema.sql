@@ -1,14 +1,31 @@
 -- PulsePay schema. Money is always integer cents (BIGINT), never floats.
+-- Every id is a UUID. Rows created at runtime get UUIDv7 (time-ordered: new
+-- rows sort after old ones, so keyset pagination and B-tree locality work as
+-- with a sequence). Seed rows get UUIDv5 derived from their unique name.
+
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";  -- uuid_generate_v5 for the seed
+
+-- RFC 9562 UUIDv7: 48-bit Unix ms timestamp, then random bits (Postgres 16 has no built-in).
+CREATE FUNCTION uuid_generate_v7() RETURNS uuid LANGUAGE sql VOLATILE AS $$
+    SELECT encode(
+        set_bit(set_bit(
+            overlay(uuid_send(gen_random_uuid())
+                    PLACING substring(int8send(floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint) FROM 3)
+                    FROM 1 FOR 6),
+            52, 1), 53, 1),
+        'hex')::uuid
+$$;
 
 CREATE TYPE account_type   AS ENUM ('TREASURY', 'WALLET', 'ESCROW');
 CREATE TYPE transfer_type  AS ENUM ('P2P', 'PAYOUT', 'FEE');
 CREATE TYPE batch_status   AS ENUM ('QUEUED', 'PROCESSING', 'SETTLING', 'COMPLETED');
 CREATE TYPE payout_status  AS ENUM ('CREATED', 'SETTLED', 'FAILED');
+CREATE TYPE row_failure    AS ENUM ('INVALID', 'DUPLICATE', 'STALE', 'FINALIZED');
 CREATE TYPE webhook_status AS ENUM ('PENDING', 'DELIVERED', 'DEAD', 'SUPERSEDED');
 
 CREATE TABLE tenants (
-    id             TEXT PRIMARY KEY,
-    name           TEXT NOT NULL,
+    id             UUID PRIMARY KEY DEFAULT uuid_generate_v7(),
+    name           TEXT NOT NULL UNIQUE,     -- handle, e.g. acme
     webhook_url    TEXT NOT NULL,
     webhook_secret TEXT NOT NULL            -- HMAC key for signing this tenant's webhooks
 );
@@ -16,48 +33,56 @@ CREATE TABLE tenants (
 -- Every cent lives in exactly one account. Total funds are consistent while
 -- SUM(balance_cents) == SUM(opening_balance_cents); money is never created.
 CREATE TABLE accounts (
-    id                    TEXT PRIMARY KEY,
-    tenant_id             TEXT REFERENCES tenants (id),
+    id                    UUID PRIMARY KEY DEFAULT uuid_generate_v7(),
+    name                  TEXT NOT NULL UNIQUE,  -- handle, e.g. wallet_alice, rcp_00001
+    tenant_id             UUID REFERENCES tenants (id),
     type                  account_type NOT NULL,
     balance_cents         BIGINT NOT NULL CHECK (balance_cents >= 0),
     opening_balance_cents BIGINT NOT NULL CHECK (opening_balance_cents >= 0)
 );
 -- A tenant funds its payouts from exactly one treasury.
 CREATE UNIQUE INDEX accounts_one_treasury_per_tenant ON accounts (tenant_id) WHERE type = 'TREASURY';
+-- Exactly one global platform_fee_escrow.
+CREATE UNIQUE INDEX accounts_one_escrow ON accounts ((true)) WHERE type = 'ESCROW';
 
 -- Uploaded CSV files. QUEUED -> PROCESSING -> SETTLING -> COMPLETED
 CREATE TABLE batches (
-    id             UUID PRIMARY KEY,
-    tenant_id      TEXT NOT NULL REFERENCES tenants (id),
+    id             UUID PRIMARY KEY DEFAULT uuid_generate_v7(),
+    tenant_id      UUID NOT NULL REFERENCES tenants (id),
     filename       TEXT,
     status         batch_status NOT NULL DEFAULT 'QUEUED',
     rows_total     INT NOT NULL,
     rows_processed INT NOT NULL DEFAULT 0,
-    rows_failed    INT NOT NULL DEFAULT 0,  -- invalid, stale or duplicate rows
+    rows_failed    INT NOT NULL DEFAULT 0,  -- = rows in failed_batch_rows
+    -- Read checkpoint into the uploaded file (UploadStore): the worker advances
+    -- it in the same transaction that applies the lines it read.
+    file_offset    BIGINT NOT NULL,         -- next byte to read
+    file_line      INT NOT NULL,            -- last physical line read
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     started_at     TIMESTAMPTZ,
     finished_at    TIMESTAMPTZ               -- last row processed
 );
 CREATE INDEX batches_tenant_idx ON batches (tenant_id, created_at DESC);
 
--- One row per CSV line, stored raw. error IS NULL means "not processed yet";
--- the worker deletes a valid row in the same transaction that applies it,
--- and sets error on a row it rejects. Rows with an error are the error CSV.
-CREATE TABLE batch_rows (
-    batch_id UUID NOT NULL REFERENCES batches (id),
-    line_no  INT  NOT NULL,
-    raw      TEXT NOT NULL,
-    error    TEXT,
+-- Lines the worker rejected: the error CSV. Applied lines need no record of
+-- their own: their payout carries batch_id and external_ref.
+CREATE TABLE failed_batch_rows (
+    batch_id     UUID NOT NULL REFERENCES batches (id),
+    line_no      INT  NOT NULL,
+    reason       row_failure NOT NULL,
+    error        TEXT NOT NULL,   -- detail, e.g. which field is invalid
+    external_ref TEXT,            -- NULL when the line could not be parsed
+    raw          TEXT NOT NULL,
     PRIMARY KEY (batch_id, line_no)
 );
 
 -- One payout per (tenant, external_ref). CREATED -> SETTLED | FAILED.
 CREATE TABLE payouts (
-    id                   BIGSERIAL PRIMARY KEY,
-    tenant_id            TEXT NOT NULL REFERENCES tenants (id),
+    id                   UUID PRIMARY KEY DEFAULT uuid_generate_v7(),
+    tenant_id            UUID NOT NULL REFERENCES tenants (id),
     batch_id             UUID NOT NULL REFERENCES batches (id),  -- the batch that last wrote it
     external_ref         TEXT NOT NULL,
-    recipient_account_id TEXT NOT NULL,
+    recipient_account_id UUID NOT NULL,          -- not a FK: an unknown recipient is a FAILED payout
     amount_cents         BIGINT NOT NULL CHECK (amount_cents > 0),
     fee_cents            BIGINT,
     status               payout_status NOT NULL DEFAULT 'CREATED',
@@ -80,12 +105,12 @@ CREATE INDEX payouts_analytics_idx ON payouts (tenant_id, updated_at)
 -- PAYOUT row (treasury -> recipient, amount - fee) and a FEE row
 -- (treasury -> escrow). Per account: balance == opening + in - out.
 CREATE TABLE transfers (
-    id              BIGSERIAL PRIMARY KEY,
+    id              UUID PRIMARY KEY DEFAULT uuid_generate_v7(),
     type            transfer_type NOT NULL,
-    from_account_id TEXT NOT NULL REFERENCES accounts (id),
-    to_account_id   TEXT NOT NULL REFERENCES accounts (id),
+    from_account_id UUID NOT NULL REFERENCES accounts (id),
+    to_account_id   UUID NOT NULL REFERENCES accounts (id),
     amount_cents    BIGINT NOT NULL CHECK (amount_cents > 0),
-    payout_id       BIGINT REFERENCES payouts (id),
+    payout_id       UUID REFERENCES payouts (id),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK ((type = 'P2P') = (payout_id IS NULL))
 );
@@ -105,9 +130,9 @@ CREATE TABLE idempotency_keys (
 -- Transactional outbox: inserted in the same transaction as the payout state
 -- change it describes. The event type lives in payload->>'type'.
 CREATE TABLE webhook_events (
-    id              BIGSERIAL PRIMARY KEY,
-    tenant_id       TEXT NOT NULL REFERENCES tenants (id),
-    payout_id       BIGINT,
+    id              UUID PRIMARY KEY DEFAULT uuid_generate_v7(),
+    tenant_id       UUID NOT NULL REFERENCES tenants (id),
+    payout_id       UUID,
     payout_version  INT,
     payload         JSONB NOT NULL,
     status          webhook_status NOT NULL DEFAULT 'PENDING',
@@ -115,6 +140,9 @@ CREATE TABLE webhook_events (
     next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_error      TEXT,
     last_latency_ms INT,
+    -- W3C traceparent of the transaction that created the event, so delivery
+    -- continues the upload's trace. Set on one event per worker chunk (a sample).
+    trace_context   TEXT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX webhook_events_due_idx ON webhook_events (tenant_id, next_attempt_at, id) WHERE status = 'PENDING';

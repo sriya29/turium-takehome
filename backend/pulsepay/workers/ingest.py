@@ -1,16 +1,17 @@
-"""BatchIngestor: batch_rows -> payouts in state CREATED.
+"""BatchIngestor: the uploaded file -> payouts in state CREATED.
 
 One transaction per chunk:
-  1. lock the next N pending rows (error IS NULL) with FOR UPDATE SKIP LOCKED
-  2. parse + validate each line, dedupe within the chunk, upsert payouts
-     (newest updated_at wins; payouts that already moved money are immutable)
-  3. delete the applied rows, set `error` on the rejected ones, write CREATED
-     webhook events (outbox), bump the batch counters
-Commit, or roll back everything. If the worker dies mid-chunk, Postgres
-releases the row locks with the connection and the rows are pending again,
-so the retried activity simply redoes the chunk: a row is either pending or
-its effects exist, never both. No lease is needed, and two attempts take
-different chunks (SKIP LOCKED) instead of the same one.
+  1. lock the batch row and read its checkpoint (file_offset, file_line)
+  2. read the next N lines of the file from there; parse + validate, dedupe
+     within the chunk, upsert payouts (newest updated_at wins; payouts that
+     already moved money are immutable)
+  3. record rejected lines in failed_batch_rows, write CREATED webhook events
+     (outbox), advance the checkpoint and the counters
+Commit, or roll back everything. If the worker dies mid-chunk, the
+checkpoint rolls back with the chunk's effects and the retried activity
+reads the same lines again: a line is either ahead of the checkpoint or its
+effects exist, never both. The row lock also serializes a retried attempt
+behind an older one that has not died yet.
 
 The loop over chunks lives in the Temporal activity (workflows/activities.py).
 """
@@ -23,17 +24,23 @@ import asyncpg
 from pulsepay.config import settings
 from pulsepay.domain import RowError, dedupe_latest, validate_line
 from pulsepay.metrics import BATCH_ROWS, CHUNK_SECONDS
+from pulsepay.models import RowFailure
 from pulsepay.services.outbox import WebhookOutbox
 from pulsepay.telemetry import current_traceparent, tracer
+from pulsepay.uploads import UploadStore
 
 logger = logging.getLogger("worker.ingest")
+
+Failure = tuple[RowFailure, str, str | None]  # reason, detail, external_ref
 _tracer = tracer("pulsepay.ingest")
 
 
 class BatchIngestor:
-    def __init__(self, pool: asyncpg.Pool, outbox: WebhookOutbox, chunk_rows: int = settings.ingest_chunk_rows) -> None:
+    def __init__(self, pool: asyncpg.Pool, outbox: WebhookOutbox, uploads: UploadStore,
+                 chunk_rows: int = settings.ingest_chunk_rows) -> None:
         self._pool = pool
         self._outbox = outbox
+        self._uploads = uploads
         self._chunk_rows = chunk_rows
 
     async def process_chunk(self, batch_id, tenant_id: str) -> bool:
@@ -46,26 +53,29 @@ class BatchIngestor:
 
     async def _process_chunk(self, batch_id, tenant_id: str, span) -> bool:
         async with self._pool.acquire() as conn, conn.transaction():
-            rows = await conn.fetch(
-                "SELECT line_no, raw FROM batch_rows WHERE batch_id = $1 AND error IS NULL "
-                "ORDER BY line_no LIMIT $2 FOR UPDATE SKIP LOCKED",
-                batch_id, self._chunk_rows,
-            )
+            pos = await conn.fetchrow(
+                "SELECT file_offset, file_line FROM batches WHERE id = $1 AND status = 'PROCESSING' FOR UPDATE",
+                batch_id)
+            if pos is None:
+                return False
+            rows, offset, line = self._uploads.read(batch_id, pos["file_offset"], pos["file_line"], self._chunk_rows)
             if not rows:
-                await self._finish_if_done(conn, batch_id)
+                await conn.execute("UPDATE batches SET status = 'SETTLING', finished_at = now() WHERE id = $1",
+                                   batch_id)
                 return False
 
-            errors: dict[int, str] = {}
+            errors: dict[int, Failure] = {}
             valid = []
-            for r in rows:
+            for line_no, raw in rows:
                 try:
-                    valid.append(validate_line(r["line_no"], r["raw"]))
+                    valid.append(validate_line(line_no, raw))
                 except RowError as e:
-                    errors[r["line_no"]] = str(e)
+                    errors[line_no] = (RowFailure.INVALID, str(e), None)
 
             winners, losers = dedupe_latest(valid)
             for row in losers:
-                errors[row.line_no] = "duplicate: a newer row for this external_ref is in the same file"
+                errors[row.line_no] = (RowFailure.DUPLICATE, "a newer row for this external_ref is in the same file",
+                                       row.external_ref)
             winners.sort(key=lambda r: r.line_no)
 
             applied = await self._upsert(conn, tenant_id, batch_id, winners)
@@ -76,24 +86,14 @@ class BatchIngestor:
             await self._outbox.insert(
                 conn, [WebhookOutbox.payout_event(tenant_id, dict(r)) for r in applied if r["inserted"]],
                 trace_context=current_traceparent())
-            await self._record_outcome(conn, batch_id, rows, errors)
+            await self._record_outcome(conn, batch_id, rows, errors, offset, line)
         span.set_attribute("rows", len(rows))
         span.set_attribute("rows_failed", len(errors))
         BATCH_ROWS.labels(tenant_id, "applied").inc(len(rows) - len(errors))
-        BATCH_ROWS.labels(tenant_id, "rejected").inc(len(errors))
+        for reason in RowFailure:
+            if n := sum(1 for e in errors.values() if e[0] is reason):
+                BATCH_ROWS.labels(tenant_id, reason.value.lower()).inc(n)
         return True
-
-    @staticmethod
-    async def _finish_if_done(conn: asyncpg.Connection, batch_id) -> None:
-        """Done only if no pending row exists at all. This check also sees rows
-        another worker has locked, so a batch is never marked done while
-        someone is still processing a chunk of it."""
-        await conn.execute(
-            "UPDATE batches SET status = 'SETTLING', finished_at = now() "
-            "WHERE id = $1 AND status = 'PROCESSING' "
-            "AND NOT EXISTS (SELECT 1 FROM batch_rows WHERE batch_id = $1 AND error IS NULL)",
-            batch_id,
-        )
 
     @staticmethod
     async def _upsert(conn: asyncpg.Connection, tenant_id: str, batch_id, winners: list) -> list[asyncpg.Record]:
@@ -106,7 +106,7 @@ class BatchIngestor:
             INSERT INTO payouts (tenant_id, batch_id, external_ref, recipient_account_id,
                                  amount_cents, source_updated_at)
             SELECT $1, $2, u.ref, u.rcp, u.amt, u.ts
-              FROM unnest($3::text[], $4::text[], $5::bigint[], $6::timestamptz[]) AS u(ref, rcp, amt, ts)
+              FROM unnest($3::text[], $4::uuid[], $5::bigint[], $6::timestamptz[]) AS u(ref, rcp, amt, ts)
             ON CONFLICT (tenant_id, external_ref) DO UPDATE
                SET recipient_account_id = EXCLUDED.recipient_account_id,
                    amount_cents = EXCLUDED.amount_cents,
@@ -124,7 +124,7 @@ class BatchIngestor:
         )
 
     @staticmethod
-    async def _explain_skipped(conn: asyncpg.Connection, tenant_id: str, skipped: list) -> dict[int, str]:
+    async def _explain_skipped(conn: asyncpg.Connection, tenant_id: str, skipped: list) -> dict[int, Failure]:
         if not skipped:
             return {}
         existing = {
@@ -138,25 +138,30 @@ class BatchIngestor:
         for w in skipped:
             ex = existing.get(w.external_ref)
             if ex is not None and w.updated_at <= ex["source_updated_at"]:
-                out[w.line_no] = f"stale: existing payout has updated_at {ex['source_updated_at'].isoformat()}"
+                out[w.line_no] = (RowFailure.STALE,
+                                  f"existing payout has updated_at {ex['source_updated_at'].isoformat()}",
+                                  w.external_ref)
             else:
-                out[w.line_no] = f"payout already {ex['status'] if ex else 'final'}; finalized payouts are immutable"
+                out[w.line_no] = (RowFailure.FINALIZED, f"payout already {ex['status'] if ex else 'final'}",
+                                  w.external_ref)
         return out
 
     @staticmethod
-    async def _record_outcome(conn: asyncpg.Connection, batch_id, rows: list, errors: dict[int, str]) -> None:
-        """Rejected rows keep their reason (the error CSV); applied rows are deleted."""
+    async def _record_outcome(conn: asyncpg.Connection, batch_id, rows: list, errors: dict[int, Failure],
+                              offset: int, line: int) -> None:
+        """Rejected lines go to failed_batch_rows (the error CSV); the
+        checkpoint moves past the chunk."""
         if errors:
+            raw = dict(rows)
+            lines = sorted(errors)
             await conn.execute(
-                "UPDATE batch_rows b SET error = u.err FROM unnest($2::int[], $3::text[]) AS u(line_no, err) "
-                "WHERE b.batch_id = $1 AND b.line_no = u.line_no",
-                batch_id, list(errors), list(errors.values()),
+                "INSERT INTO failed_batch_rows (batch_id, line_no, reason, error, external_ref, raw) "
+                "SELECT $1, * FROM unnest($2::int[], $3::row_failure[], $4::text[], $5::text[], $6::text[])",
+                batch_id, lines, [errors[n][0].value for n in lines], [errors[n][1] for n in lines],
+                [errors[n][2] for n in lines], [raw[n] for n in lines],
             )
-        done = [r["line_no"] for r in rows if r["line_no"] not in errors]
-        if done:
-            await conn.execute("DELETE FROM batch_rows WHERE batch_id = $1 AND line_no = ANY($2::int[])",
-                               batch_id, done)
         await conn.execute(
-            "UPDATE batches SET rows_processed = rows_processed + $2, rows_failed = rows_failed + $3 WHERE id = $1",
-            batch_id, len(rows), len(errors),
+            "UPDATE batches SET rows_processed = rows_processed + $2, rows_failed = rows_failed + $3, "
+            "file_offset = $4, file_line = $5 WHERE id = $1",
+            batch_id, len(rows), len(errors), offset, line,
         )

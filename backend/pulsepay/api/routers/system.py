@@ -1,4 +1,6 @@
-from fastapi import APIRouter
+from uuid import UUID
+
+from fastapi import APIRouter, Query
 
 from pulsepay.api.deps import System
 from pulsepay.api.schemas import AccountOut, HealthOut, InvariantsOut, SystemBalanceOut, TenantOut
@@ -29,6 +31,12 @@ async def system_invariants(system: System):
     return await system.invariants()
 
 
+@router.get("/accounts", response_model=list[AccountOut])
+async def find_accounts(system: System, name: str = Query(min_length=1, max_length=64)):
+    """Look an account up by its unique name (e.g. `wallet_alice`, `rcp_00001`)."""
+    return await system.accounts_named(name)
+
+
 @router.get("/accounts/{account_id}", response_model=AccountOut)
-async def get_account(account_id: str, system: System):
-    return await system.account(account_id)
+async def get_account(account_id: UUID, system: System):
+    return await system.account(str(account_id))

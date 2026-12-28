@@ -20,17 +20,18 @@ class HealthOut(BaseModel):
 
 
 class TenantOut(BaseModel):
-    id: str
+    id: UUID
     name: str
     webhook_url: str
-    treasury_account_id: str
+    treasury_account_id: UUID
     treasury_balance_cents: int
     mock_mode: MockMode
 
 
 class AccountOut(_Out):
-    id: str
-    tenant_id: str | None
+    id: UUID
+    name: str
+    tenant_id: UUID | None
     type: AccountType
     balance_cents: int
     opening_balance_cents: int
@@ -45,7 +46,7 @@ class SystemBalanceOut(BaseModel):
 
 
 class AccountMismatch(BaseModel):
-    id: str
+    id: UUID
     balance_cents: int
     expected_cents: int
 
@@ -59,16 +60,16 @@ class InvariantsOut(SystemBalanceOut):
 # --------------------------------------------------------------- transfers
 
 class TransferIn(BaseModel):
-    from_account_id: str = Field(min_length=1, max_length=64)
-    to_account_id: str = Field(min_length=1, max_length=64)
+    from_account_id: UUID
+    to_account_id: UUID
     amount_cents: int = Field(gt=0, le=1_000_000_000_000)
 
 
 class TransferOut(BaseModel):
-    id: int
+    id: UUID
     type: TransferType
-    from_account_id: str
-    to_account_id: str
+    from_account_id: UUID
+    to_account_id: UUID
     amount_cents: int
     from_balance_cents: int
     to_balance_cents: int
@@ -83,14 +84,14 @@ class BusinessError(BaseModel):
 
 class BatchCreatedOut(BaseModel):
     id: UUID
-    tenant_id: str
+    tenant_id: UUID
     status: BatchStatus
     rows_total: int
 
 
 class BatchOut(_Out):
     id: UUID
-    tenant_id: str
+    tenant_id: UUID
     filename: str | None
     status: BatchStatus
     rows_total: int
@@ -110,11 +111,12 @@ class BatchOut(_Out):
 # ----------------------------------------------------------------- payouts
 
 class PayoutOut(_Out):
-    id: int
-    tenant_id: str
+    id: UUID
+    tenant_id: UUID
     batch_id: UUID
     external_ref: str
-    recipient_account_id: str
+    recipient_account_id: UUID
+    recipient_name: str | None = None
     amount_cents: int
     fee_cents: int | None
     status: PayoutStatus
@@ -133,13 +135,14 @@ class PayoutPage(BaseModel):
 # --------------------------------------------------------------- analytics
 
 class TopRecipient(BaseModel):
-    recipient_account_id: str
+    recipient_account_id: UUID
+    recipient_name: str | None
     volume_cents: int
     payouts: int
 
 
 class AnalyticsOut(BaseModel):
-    tenant_id: str
+    tenant_id: UUID
     window: str
     total_volume_cents: int
     settled_count: int
@@ -162,7 +165,7 @@ class Latency(BaseModel):
 
 
 class WebhookStatsOut(BaseModel):
-    tenant_id: str
+    tenant_id: UUID
     queued: int
     retrying: int
     dead: int
@@ -173,8 +176,9 @@ class WebhookStatsOut(BaseModel):
 
 
 class DeadEventOut(BaseModel):
-    id: int
-    payout_id: int | None
+    id: UUID
+    payout_id: UUID | None
+    external_ref: str | None
     payout_version: int | None
     event_type: str | None
     attempts: int
@@ -184,7 +188,7 @@ class DeadEventOut(BaseModel):
 
 
 class ReplayOut(BaseModel):
-    id: int
+    id: UUID
     status: str
 
 
@@ -197,15 +201,15 @@ class ModeIn(BaseModel):
 
 
 class ModeOut(BaseModel):
-    tenant_id: str
+    tenant_id: UUID
     mode: MockMode
 
 
 # ------------------------------------------------------------------ stress
 
 class BurstIn(BaseModel):
-    slow_tenant: str = "globex"
-    healthy_tenant: str = "acme"
+    slow_tenant: str = Field("globex", description="tenant name or id")
+    healthy_tenant: str = Field("acme", description="tenant name or id")
     events_per_tenant: int = Field(200, ge=1, le=5000)
     set_slow_mode: bool = True
 

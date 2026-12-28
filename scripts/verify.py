@@ -72,6 +72,30 @@ def get(path):
     return http("GET", path)[1]
 
 
+# Every id is a UUID. Tests name tenants and accounts by their unique name;
+# these resolve the ids once through the API.
+_TENANTS: dict[str, str] = {}
+_ACCOUNTS: dict[str, str] = {}
+SEED_NS = uuid.uuid5(uuid.NAMESPACE_DNS, "pulsepay")
+
+
+def tid(name: str) -> str:
+    if not _TENANTS:
+        _TENANTS.update({t["name"]: t["id"] for t in get("/tenants")})
+    return _TENANTS[name]
+
+
+def aid(name: str) -> str:
+    if name not in _ACCOUNTS:
+        _ACCOUNTS[name] = get(f"/accounts?name={name}")[0]["id"]
+    return _ACCOUNTS[name]
+
+
+def rcp(n: int) -> str:
+    """Seeded recipient wallet rcp_<n> (UUIDv5 of its name, as in 002_seed.sql)."""
+    return str(uuid.uuid5(SEED_NS, f"rcp_{n:05d}"))
+
+
 def check(cond: bool, msg: str) -> None:
     print(f"  {'PASS' if cond else 'FAIL'}  {msg}")
     if not cond:
@@ -91,7 +115,7 @@ def upload_csv(tenant: str, path: str, key: str | None = None):
     headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
     if key:
         headers["Idempotency-Key"] = key
-    return http("POST", f"/tenants/{tenant}/payout-batches", raw=body, headers=headers, timeout=300)
+    return http("POST", f"/tenants/{tid(tenant)}/payout-batches", raw=body, headers=headers, timeout=300)
 
 
 def gen_csv(path: str, rows: int, prefix: str, shift_hours: float = 0, seed: int = 7) -> None:
@@ -111,7 +135,7 @@ def wait_batch(batch_id: str, timeout: float = 900, until=("COMPLETED",)) -> dic
 
 
 def treasury(tenant: str) -> int:
-    return next(t["treasury_balance_cents"] for t in get("/tenants") if t["id"] == tenant)
+    return next(t["treasury_balance_cents"] for t in get("/tenants") if t["name"] == tenant)
 
 
 def invariants(label: str) -> None:
@@ -149,7 +173,7 @@ class SseListener(threading.Thread):
     def run(self) -> None:
         deadline = time.time() + self.seconds
         try:
-            with urllib.request.urlopen(f"{BASE}/tenants/{self.tenant}/events", timeout=20) as r:
+            with urllib.request.urlopen(f"{BASE}/tenants/{tid(self.tenant)}/events", timeout=20) as r:
                 self.connected.set()
                 event = None
                 while time.time() < deadline:
@@ -178,14 +202,14 @@ def test_transfers() -> None:
 
 def test_idempotency_race() -> None:
     section("Idempotency under a concurrent retry storm")
-    before = get("/accounts/wallet_bob")["balance_cents"]
+    before = get(f"/accounts/{aid('wallet_bob')}")["balance_cents"]
     key = f"verify-{uuid.uuid4()}"
-    body = {"from_account_id": "wallet_alice", "to_account_id": "wallet_bob", "amount_cents": 1}
+    body = {"from_account_id": aid("wallet_alice"), "to_account_id": aid("wallet_bob"), "amount_cents": 1}
     with cf.ThreadPoolExecutor(20) as ex:
         results = list(ex.map(lambda _: http("POST", "/transfers", body, {"Idempotency-Key": key}), range(20)))
     statuses = {r[0] for r in results}
     ids = {r[1].get("id") for r in results if isinstance(r[1], dict)}
-    after = get("/accounts/wallet_bob")["balance_cents"]
+    after = get(f"/accounts/{aid('wallet_bob')}")["balance_cents"]
     check(statuses == {201} and len(ids) == 1, f"20 concurrent identical requests -> one transfer id ({statuses}, {len(ids)} ids)")
     check(after - before == 1, f"balance moved exactly once (delta {after - before})")
     replayed = sum(1 for r in results if r[2].get("idempotent-replayed") or r[2].get("Idempotent-Replayed"))
@@ -207,10 +231,14 @@ def test_batch_and_stale(tmp: str) -> str:
     check(done["rows_processed"] == done["rows_total"] == 20_000, "all rows processed")
     _, report, _ = http("GET", f"/payout-batches/{b['id']}/errors.csv")
     lines = list(csv.reader(io.StringIO(report.decode())))[1:]
-    reasons = " ".join(r[1] for r in lines)
+    reasons = {r[1] for r in lines}
+    details = " ".join(r[3] for r in lines)
     check(len(lines) == done["rows_failed"] > 0, f"error CSV has one line per failed row ({len(lines)} == {done['rows_failed']})")
-    check("duplicate" in reasons and "amount_cents" in reasons, "error CSV explains invalid and duplicate rows")
-    failed = get("/tenants/acme/payouts?status=FAILED&limit=1")["items"]
+    check({"INVALID", "DUPLICATE"} <= reasons and "amount_cents" in details,
+          f"error CSV gives a reason and detail per row ({sorted(reasons)})")
+    dup = next(r for r in lines if r[1] == "DUPLICATE")
+    check(dup[2].startswith(prefix), "rejected rows that parsed carry their external_ref")
+    failed = get(f"/tenants/{tid('acme')}/payouts?status=FAILED&limit=1")["items"]
     check(bool(failed) and failed[0]["failure_reason"] == "recipient_not_found", "unknown recipients -> FAILED payouts")
     check(treasury("acme") < t0, f"treasury paid out {t0 - treasury('acme')} cents")
     invariants("after batch")
@@ -223,7 +251,8 @@ def test_batch_and_stale(tmp: str) -> str:
     check(sdone["rows_failed"] == sdone["rows_total"],
           f"stale re-upload rejected every row ({sdone['rows_failed']}/{sdone['rows_total']})")
     _, report, _ = http("GET", f"/payout-batches/{sb['id']}/errors.csv")
-    check("stale:" in report.decode(), "rows reported as stale in the error CSV")
+    stale_reasons = {r[1] for r in list(csv.reader(io.StringIO(report.decode())))[1:]}
+    check("STALE" in stale_reasons, f"rows reported as STALE in the error CSV ({sorted(stale_reasons)})")
     check(treasury("acme") == t1, "stale re-upload moved no money")
     return prefix
 
@@ -233,8 +262,8 @@ def test_pagination_during_ingest(tmp: str) -> None:
     prefix = f"p{uuid.uuid4().hex[:6]}"
     path = os.path.join(tmp, f"{prefix}.csv")
     gen_csv(path, 150_000, prefix, seed=11)
-    first = get("/tenants/acme/payouts?limit=1")["items"]
-    start_before = (first[0]["id"] + 1) if first else None
+    first = get(f"/tenants/{tid('acme')}/payouts?limit=1")["items"]
+    start_before = first[0]["id"] if first else None  # page the rows that existed before the upload
     _, b, _ = upload_csv("acme", path)
     while get(f"/payout-batches/{b['id']}")["rows_processed"] < 5_000:
         time.sleep(0.1)  # make sure ingestion is actually inserting while we page
@@ -244,7 +273,7 @@ def test_pagination_during_ingest(tmp: str) -> None:
         cur = base64.urlsafe_b64encode(json.dumps({"before": start_before}).encode()).decode().rstrip("=") if start_before else None
         seen = []
         for _ in range(max_pages):
-            q = "/tenants/acme/payouts?limit=500" + (f"&cursor={cur}" if cur else "")
+            q = f"/tenants/{tid('acme')}/payouts?limit=500" + (f"&cursor={cur}" if cur else "")
             page = get(q)
             seen.extend(p["id"] for p in page["items"])
             cur = page["next_cursor"]
@@ -274,7 +303,7 @@ def wait_webhook_queue_drained(tenant: str, timeout: float = 900) -> None:
     so we measure isolation, not backlog."""
     deadline, last = time.time() + timeout, None
     while time.time() < deadline:
-        s = get(f"/tenants/{tenant}/webhooks/stats")
+        s = get(f"/tenants/{tid(tenant)}/webhooks/stats")
         if s["queued"] == 0:
             return
         if last is None or time.time() - last > 15:
@@ -287,17 +316,17 @@ def wait_webhook_queue_drained(tenant: str, timeout: float = 900) -> None:
 def test_webhooks() -> None:
     section("Webhook retries + tenant isolation")
     wait_webhook_queue_drained("acme")
-    http("PUT", "/mock-webhook/acme/mode", {"mode": "error"})
+    http("PUT", f"/mock-webhook/{tid('acme')}/mode", {"mode": "error"})
     burst = http("POST", "/stress/webhook-burst", {"slow_tenant": "globex", "healthy_tenant": "acme",
                                                     "events_per_tenant": 20, "set_slow_mode": False})[1]
     time.sleep(3)
-    s = get("/tenants/acme/webhooks/stats")
+    s = get(f"/tenants/{tid('acme')}/webhooks/stats")
     check(s["retrying"] > 0, f"failing endpoint -> events scheduled for retry ({s['retrying']} retrying)")
-    http("PUT", "/mock-webhook/acme/mode", {"mode": "ok"})
+    http("PUT", f"/mock-webhook/{tid('acme')}/mode", {"mode": "ok"})
     deadline = time.time() + 60
     st = {}
     while time.time() < deadline:
-        st = get(f"/stress/webhook-burst/{burst['burst_id']}")["tenants"]["acme"]
+        st = get(f"/stress/webhook-burst/{burst['burst_id']}")["tenants"][tid("acme")]
         if st["delivered"] == st["total"]:
             break
         time.sleep(1)
@@ -310,14 +339,14 @@ def test_webhooks() -> None:
     acme = globex = {}
     while time.time() - started < 60:
         t = get(f"/stress/webhook-burst/{burst['burst_id']}")["tenants"]
-        acme, globex = t["acme"], t["globex"]
+        acme, globex = t[tid("acme")], t[tid("globex")]
         if acme["delivered"] == acme["total"]:
             break
         time.sleep(0.5)
     elapsed = time.time() - started
     check(acme["delivered"] == acme["total"], f"healthy tenant drained 200 events in ~{elapsed:.1f}s (p95 {acme['p95_ms']} ms)")
     check(globex["delivered"] < globex["total"], f"slow tenant still in progress meanwhile ({globex['delivered']}/{globex['total']})")
-    http("PUT", "/mock-webhook/globex/mode", {"mode": "ok"})
+    http("PUT", f"/mock-webhook/{tid('globex')}/mode", {"mode": "ok"})
 
 
 def test_malformed_lines(tmp: str) -> None:
@@ -327,11 +356,11 @@ def test_malformed_lines(tmp: str) -> None:
     ts = "2026-12-01T00:00:00Z"
     lines = [
         "external_ref,recipient_account_id,amount_cents,updated_at",
-        f"{prefix}-ok-1,rcp_00001,100,{ts}",
-        f"{prefix}-nul,rcp_00\x0002,100,{ts}",                 # NUL byte
-        f'{prefix}-quote,"rcp_00003,100,{ts}',                   # unclosed quote
-        f"{prefix}-huge,rcp_00004," + "9" * 500_000 + f",{ts}",  # 500 KB field
-        f"{prefix}-ok-2,rcp_00005,100,{ts}",
+        f"{prefix}-ok-1,{rcp(1)},100,{ts}",
+        f"{prefix}-nul,{rcp(2)[:10]}\x00{rcp(2)[11:]},100,{ts}",  # NUL byte
+        f'{prefix}-quote,"{rcp(3)},100,{ts}',                     # unclosed quote
+        f"{prefix}-huge,{rcp(4)}," + "9" * 500_000 + f",{ts}",    # 500 KB field
+        f"{prefix}-ok-2,{rcp(5)},100,{ts}",
     ]
     with open(path, "w", encoding="utf-8", newline="") as f:
         f.write("\n".join(lines) + "\n")
@@ -341,7 +370,7 @@ def test_malformed_lines(tmp: str) -> None:
         return
     done = wait_batch(b["id"])
     check(done["rows_total"] == 5, f"each physical line is one row, nothing swallowed (rows_total {done['rows_total']})")
-    ok = [get(f"/tenants/acme/payouts?external_ref={prefix}-ok-{i}")["items"] for i in (1, 2)]
+    ok = [get(f"/tenants/{tid('acme')}/payouts?external_ref={prefix}-ok-{i}")["items"] for i in (1, 2)]
     check(done["rows_failed"] == 3 and all(ok), f"good rows applied, bad rows reported ({done['rows_failed']} failed)")
     _, report, _ = http("GET", f"/payout-batches/{b['id']}/errors.csv")
     bad_lines = {int(r[0]) for r in list(csv.reader(io.StringIO(report.decode())))[1:]}
@@ -356,26 +385,26 @@ def test_newest_row_wins_in_file(tmp: str) -> None:
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["external_ref", "recipient_account_id", "amount_cents", "updated_at"])
-        w.writerow([target, "rcp_00001", 111, "2026-12-01T00:00:00Z"])      # line 2, chunk 1: older
+        w.writerow([target, rcp(1), 111, "2026-12-01T00:00:00Z"])      # line 2, chunk 1: older
         for i in range(12_000):                                             # pushes the newer row 2 chunks later
-            w.writerow([f"{prefix}-{i}", f"rcp_{i % 2000 + 1:05d}", 100 + i % 50, "2026-12-01T00:00:00Z"])
-        w.writerow([target, "rcp_00002", 222, "2026-12-02T00:00:00Z"])      # chunk 3: newer
+            w.writerow([f"{prefix}-{i}", rcp(i % 2000 + 1), 100 + i % 50, "2026-12-01T00:00:00Z"])
+        w.writerow([target, rcp(2), 222, "2026-12-02T00:00:00Z"])      # chunk 3: newer
     _, b, _ = upload_csv("acme", path)
     done = wait_batch(b["id"])
-    p = get(f"/tenants/acme/payouts?external_ref={target}")["items"]
-    check(bool(p) and p[0]["amount_cents"] == 222 and p[0]["recipient_account_id"] == "rcp_00002",
+    p = get(f"/tenants/{tid('acme')}/payouts?external_ref={target}")["items"]
+    check(bool(p) and p[0]["amount_cents"] == 222 and p[0]["recipient_account_id"] == rcp(2),
           f"payout settled with the newer row's values ({p[0]['amount_cents'] if p else None} to "
           f"{p[0]['recipient_account_id'] if p else None})")
     _, report, _ = http("GET", f"/payout-batches/{b['id']}/errors.csv")
-    finalized_skips = [r for r in csv.reader(io.StringIO(report.decode())) if "finalized payouts are immutable" in "".join(r)]
+    finalized_skips = [r for r in csv.reader(io.StringIO(report.decode())) if r[1] == "FINALIZED"]
     check(not finalized_skips, f"no row in the file lost to an already-settled older row ({len(finalized_skips)})")
 
 
 def test_webhook_ordering(tmp: str) -> None:
     section("Webhook ordering per payout through an outage")
     wait_webhook_queue_drained("acme")
-    r0 = get("/tenants/acme/webhooks/stats")
-    http("PUT", "/mock-webhook/acme/mode", {"mode": "error"})
+    r0 = get(f"/tenants/{tid('acme')}/webhooks/stats")
+    http("PUT", f"/mock-webhook/{tid('acme')}/mode", {"mode": "error"})
     prefix = f"o{uuid.uuid4().hex[:6]}"
     path = os.path.join(tmp, f"{prefix}.csv")
     gen_csv(path, 3_000, prefix, seed=5)
@@ -383,14 +412,14 @@ def test_webhook_ordering(tmp: str) -> None:
         _, b, _ = upload_csv("acme", path)
         done = wait_batch(b["id"])  # SETTLED/FAILED events are created while CREATED events are failing
     finally:
-        http("PUT", "/mock-webhook/acme/mode", {"mode": "ok"})
+        http("PUT", f"/mock-webhook/{tid('acme')}/mode", {"mode": "ok"})
     deadline = time.time() + 180
     while time.time() < deadline:
-        s = get("/tenants/acme/webhooks/stats")
+        s = get(f"/tenants/{tid('acme')}/webhooks/stats")
         if s["queued"] == 0 and s["retrying"] == 0:
             break
         time.sleep(1)
-    r1 = get("/tenants/acme/webhooks/stats")
+    r1 = get(f"/tenants/{tid('acme')}/webhooks/stats")
     delta = lambda k: r1["receiver"].get(k, 0) - r0["receiver"].get(k, 0)  # noqa: E731
     check(done["status"] == "COMPLETED", "batch completed during the outage")
     check(r1["dead"] == r0["dead"] and r1["queued"] == r1["retrying"] == 0,
@@ -439,7 +468,7 @@ def test_orchestration_and_observability(tmp: str) -> None:
     _, b, _ = upload_csv("acme", path)
     done = wait_batch(b["id"], timeout=120)
     check(done["status"] == "COMPLETED", "batch completed")
-    check(workflow_status(b["id"]) == "COMPLETED", f"Temporal workflow batch-{b['id'][:8]} COMPLETED")
+    check(workflow_status(b["id"]) == "COMPLETED", f"Temporal workflow batch-…{b['id'][-8:]} COMPLETED")
 
     deadline = time.time() + 10
     while time.time() < deadline and not any(e == "batch" and d.get("id") == b["id"] and d.get("status") == "COMPLETED"
@@ -456,7 +485,11 @@ def test_orchestration_and_observability(tmp: str) -> None:
         targets = get_url(f"{PROMETHEUS}/api/v1/targets")["data"]["activeTargets"]
         health = {t["labels"]["job"]: t["health"] for t in targets}
         check(all(health.get(j) == "up" for j in ("api", "worker", "dispatcher")), f"Prometheus scrapes every process {health}")
-        q = get_url(f"{PROMETHEUS}/api/v1/query?query=sum(pulsepay_batch_rows_total)")["data"]["result"]
+        deadline = time.time() + 20  # Prometheus scrapes every 5s; a freshly restarted worker needs one scrape
+        q = []
+        while time.time() < deadline and not (q and float(q[0]["value"][1]) > 0):
+            q = get_url(f"{PROMETHEUS}/api/v1/query?query=sum(pulsepay_batch_rows_total)")["data"]["result"]
+            time.sleep(1)
         check(bool(q) and float(q[0]["value"][1]) > 0, "worker metrics reach Prometheus (pulsepay_batch_rows_total)")
     except Exception as e:
         check(False, f"Prometheus reachable at {PROMETHEUS} ({e})")
