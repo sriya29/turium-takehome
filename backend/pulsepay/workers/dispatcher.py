@@ -89,7 +89,7 @@ class TenantLane:
             self.tenant_id, limit, lease,
         )
 
-    async def _superseded(self, events: list[asyncpg.Record]) -> set[int]:
+    async def _superseded(self, events: list[asyncpg.Record]) -> set[str]:
         candidates = [e for e in events if e["payout_id"] is not None]
         if not candidates:
             return set()
@@ -112,7 +112,7 @@ class TenantLane:
             )
         return ids
 
-    async def _defer_blocked(self, events: list[asyncpg.Record]) -> set[int]:
+    async def _defer_blocked(self, events: list[asyncpg.Record]) -> set[str]:
         """Per-payout ordering. A claimed event with an older version of the
         same payout still PENDING (in flight, or waiting to retry) is not
         sent: it is pushed back to when that older event is next due, and

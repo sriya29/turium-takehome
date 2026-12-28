@@ -33,7 +33,7 @@ class Ledger:
         )
         return {r["id"]: r for r in rows}
 
-    async def apply(self, conn: asyncpg.Connection, movements: list[Movement]) -> list[int]:
+    async def apply(self, conn: asyncpg.Connection, movements: list[Movement]) -> list[str]:
         """Record movements in `transfers` and apply them to balances. The
         caller must hold the account locks and have checked funds. Each
         account is updated once, with its summed delta."""

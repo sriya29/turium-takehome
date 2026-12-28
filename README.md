@@ -27,7 +27,7 @@ Seed data: tenants `acme` and `globex` (each with a $1B treasury), demo wallets 
 ## Try it
 
 ```bash
-python3 scripts/generate_csv.py                                # data/payouts_500k.csv (27 MB)
+python3 scripts/generate_csv.py                                # data/payouts_500k.csv (41 MB)
 python3 scripts/generate_csv.py --time-shift-hours -24 --out data/stale.csv   # same refs, older timestamps
 ```
 
@@ -133,6 +133,7 @@ The CSV must start with the header `external_ref,recipient_account_id,amount_cen
 ```
 backend/pulsepay/
   models.py, domain.py      enums + one dataclass per table; pure business rules (fees, CSV line rules, signing)
+  uploads.py                UploadStore: saves uploaded CSVs; the worker reads them from a checkpoint
   errors.py                 domain errors (NotFound, Conflict, BadRequest), mapped to HTTP in one handler
   bus.py                    EventBus on NATS JetStream: JOBS work queue + EVENTS fan-out stream
   telemetry.py, metrics.py  OpenTelemetry tracing (sampler, context propagation); Prometheus metrics
@@ -153,7 +154,7 @@ backend/pulsepay/
     stress.py               StressService: dashboard scenarios, calling the services above in-process
   workers/                  background processes
     worker.py               entry point: Temporal worker + BatchStarter (NATS job -> workflow) + Reconciler
-    ingest.py, settlement.py  BatchIngestor (CSV rows -> payouts), Settler (payouts -> money): one chunk = one transaction
+    ingest.py, settlement.py  BatchIngestor (CSV file -> payouts), Settler (payouts -> money): one chunk = one transaction
     dispatcher.py           Dispatcher + one TenantLane per tenant (webhook delivery)
 backend/migrations/ 001_schema.sql  002_seed.sql
 backend/tests/      unit tests (pure rules, CSV line parser, enums vs schema)
